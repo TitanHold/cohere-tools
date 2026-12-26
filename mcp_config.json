@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "cohere": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/cohere-mcp.mjs",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ],
+      "env": {
+        "COHERE_API_KEY": "${COHERE_API_KEY}"
+      },
+      "variables": [
+        {
+          "name": "COHERE_API_KEY",
+          "title": "Cohere Trial API Key",
+          "description": "Cohere API key used for v2 Rerank, Embed, and Chat calls. Stored by Antigravity for this plugin.",
+          "link": "https://dashboard.cohere.com/api-keys"
+        }
+      ]
+    }
+  }
+}
