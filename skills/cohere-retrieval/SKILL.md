@@ -1,13 +1,9 @@
 ---
 name: cohere-retrieval
 description: >-
-  Use Cohere trial-safe MCP tools (cohere_budget_status, cohere_backends_status,
-  cohere_corpus_index, cohere_corpus_search, cohere_corpus_manage,
-  cohere_rerank, cohere_embed, cohere_embed_search, cohere_chat) to index local
-  folders into BM25 corpora, run hybrid/reranked search across Cohere Cloud or
-  local OpenAI/rerank backends, or perform grounded citation checks, translation,
-  and concise second opinions without exhausting a Cohere Trial key's 1,000
-  calls/month quota.
+  Index local folders into BM25 corpora, run hybrid/reranked search across
+  Cohere Cloud or local OpenAI/rerank backends, and check grounded citations
+  or translations while respecting the 1,000 calls/month Trial cap.
 ---
 
 # Cohere Retrieval & Multi-Backend Budget Discipline
