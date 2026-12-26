@@ -6,13 +6,16 @@ import crypto from "node:crypto";
 import readline from "node:readline";
 
 const SERVER_NAME = "cohere-tools";
-const SERVER_VERSION = "1.2.1";
+const SERVER_VERSION = "1.2.2";
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 const DEFAULT_API_BASE = "https://api.cohere.com";
 const DEFAULT_MONTHLY_CAP = 950;
 const DEFAULT_EMBED_CACHE_MAX_ENTRIES = 25_000;
 const REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_LOCAL_TIMEOUT_MS = 120_000;
+const MIN_LOCAL_TIMEOUT_MS = 1_000;
+const MAX_LOCAL_TIMEOUT_MS = 600_000;
 const MAX_EMBED_BATCH_SIZE = 96;
 const RRF_K = 60;
 const VALID_PROVIDERS = new Set(["cohere", "local", "auto"]);
@@ -208,6 +211,25 @@ function getLocalApiKey() {
   return (process.env.COHERE_LOCAL_API_KEY || "").trim();
 }
 
+function getLocalTimeoutMs() {
+  const raw = (process.env.COHERE_LOCAL_TIMEOUT_MS || "").trim();
+  if (!raw) {
+    return DEFAULT_LOCAL_TIMEOUT_MS;
+  }
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(
+      `Invalid COHERE_LOCAL_TIMEOUT_MS='${raw}'. Expected an integer between ${MIN_LOCAL_TIMEOUT_MS} and ${MAX_LOCAL_TIMEOUT_MS} (milliseconds).`,
+    );
+  }
+  const value = Number.parseInt(raw, 10);
+  if (value < MIN_LOCAL_TIMEOUT_MS || value > MAX_LOCAL_TIMEOUT_MS) {
+    throw new Error(
+      `Invalid COHERE_LOCAL_TIMEOUT_MS='${raw}'. Expected an integer between ${MIN_LOCAL_TIMEOUT_MS} and ${MAX_LOCAL_TIMEOUT_MS} (milliseconds).`,
+    );
+  }
+  return value;
+}
+
 function getLocalDefaultModel(capability) {
   if (capability === "chat") {
     return (process.env.COHERE_LOCAL_CHAT_MODEL || "").trim() || DEFAULT_LOCAL_MODELS.chat;
@@ -258,7 +280,7 @@ function ensureLocalBaseOrThrow(capability) {
   if (!base) {
     const capEnv = `COHERE_LOCAL_${capability.toUpperCase()}_BASE`;
     throw new Error(
-      `No local ${capability} backend configured. Set COHERE_LOCAL_API_BASE or ${capEnv} (see docs/local-backends.md for Ollama, llama-swap/llama-server, GPUStack, LocalAI, LM Studio, Infinity, or vLLM).`,
+      `No local ${capability} backend configured. Set COHERE_LOCAL_API_BASE or ${capEnv} (see docs/local-backends.md for Unsloth Studio, Ollama, llama-swap/llama-server, GPUStack, LocalAI, LM Studio, Infinity, or vLLM).`,
     );
   }
   return base;
@@ -736,7 +758,8 @@ function buildLocalHeaders() {
   return headers;
 }
 
-async function localFetchJson(url, { method = "POST", body = undefined, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+async function localFetchJson(url, { method = "POST", body = undefined, timeoutMs = undefined } = {}) {
+  const effectiveTimeoutMs = timeoutMs ?? getLocalTimeoutMs();
   const safeUrl = redactUrl(url);
   let response;
   let rawText = "";
@@ -744,7 +767,7 @@ async function localFetchJson(url, { method = "POST", body = undefined, timeoutM
     const opts = {
       method,
       headers: buildLocalHeaders(),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.timeout(effectiveTimeoutMs),
     };
     if (body !== undefined) {
       opts.body = JSON.stringify(body);
@@ -753,7 +776,7 @@ async function localFetchJson(url, { method = "POST", body = undefined, timeoutM
     rawText = await response.text();
   } catch (err) {
     if (err?.name === "TimeoutError" || err?.name === "AbortError") {
-      throw new Error(`Local backend request to ${safeUrl} timed out after ${timeoutMs}ms.`);
+      throw new Error(`Local backend request to ${safeUrl} timed out after ${effectiveTimeoutMs}ms.`);
     }
     throw new Error(`Network error calling local backend (${safeUrl}): ${err.message}`);
   }
@@ -2420,6 +2443,7 @@ function summarizeLocalBackends() {
       default_model: getLocalDefaultModel("rerank"),
     },
     api_key_configured: Boolean(getLocalApiKey()),
+    timeout_ms: getLocalTimeoutMs(),
   };
 }
 

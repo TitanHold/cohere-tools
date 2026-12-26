@@ -13,7 +13,8 @@ The `cohere-tools_cohere` MCP server wraps Cohere v2 REST endpoints (`rerank`, `
 ## 1. Check Budget & Local Backends First
 
 - Call `cohere_budget_status` (0 calls) before batch work. Cloud soft warning triggers at **800 / 950** calls (or `80%` of `COHERE_MONTHLY_CALL_CAP`).
-- Call `cohere_backends_status` (0 cloud calls) to probe configured local managers (`llama-swap` + `llama-server`, Ollama, GPUStack, LocalAI, LM Studio, Infinity, vLLM) and inspect live local model IDs.
+- Call `cohere_backends_status` (0 cloud calls) to probe configured local managers (`llama-swap` + `llama-server`, Unsloth Studio, Ollama, GPUStack, LocalAI, LM Studio, Infinity, vLLM) and inspect live local model IDs.
+- For `llama-server --embedding`, launch with `-b 2048 -ub 2048` (or lower `chunk_chars`, e.g. `1200`) to avoid HTTP 400 on the default `-ub 512` limit. Tune `COHERE_LOCAL_TIMEOUT_MS` (default `120000`, range `1000`–`600000`) for slow/CPU-offloaded local models.
 - Do **not** set `override_cap: true` unless the user explicitly asks to bypass the cloud cap guard.
 
 ## 2. Route Sensitive or Bulk Work to Local Backends

@@ -1,4 +1,4 @@
-# Local Backends Guide (`cohere-tools` v1.2.1)
+# Local Backends Guide (`cohere-tools` v1.2.2)
 
 `cohere-tools` can route `chat`, `embed`, and `rerank` independently between **Cohere Cloud v2** and any local **OpenAI-compatible** (`/v1/chat/completions`, `/v1/embeddings`) + **Cohere-compatible rerank** (`/v1/rerank` or `/rerank`) backend.
 
@@ -24,6 +24,7 @@ All local variables are optional and can be set in your OS environment or inside
 | `COHERE_LOCAL_CHAT_MODEL` | `command-r7b` | Default local chat model. |
 | `COHERE_LOCAL_EMBED_MODEL` | `bge-m3` | Default local embedding model. |
 | `COHERE_LOCAL_RERANK_MODEL` | `bge-reranker-v2-m3` | Default local rerank model. |
+| `COHERE_LOCAL_TIMEOUT_MS` | `120000` | Timeout in ms for local chat, embed, and rerank requests (range `1000`–`600000`). Useful for cold model loads and CPU-offloaded MoE models. |
 
 ## External Model Manager Examples
 
@@ -93,6 +94,25 @@ Infinity serves `/embeddings`, `/rerank`, and `/models` (all automatically handl
 COHERE_LOCAL_RERANK_BASE=http://127.0.0.1:7997
 COHERE_LOCAL_RERANK_MODEL=BAAI/bge-reranker-v2-m3
 ```
+
+### 7. Unsloth Studio (Desktop / Headless API for Chat + Embeddings)
+
+Unsloth Studio (`unsloth studio --api-only -H 127.0.0.1 -p 8888`) exposes `/v1/models`, `/v1/chat/completions`, and `/v1/embeddings` with on-demand model swapping. It does **not** expose `/v1/rerank`, so leave `COHERE_LOCAL_RERANK_BASE` unset to keep Rerank on Cohere Cloud:
+
+```bash
+COHERE_LOCAL_CHAT_BASE=http://127.0.0.1:8888
+COHERE_LOCAL_EMBED_BASE=http://127.0.0.1:8888
+COHERE_LOCAL_CHAT_MODEL=unsloth/Qwen3.5-4B-MTP-GGUF
+COHERE_LOCAL_EMBED_MODEL=unsloth/embeddinggemma-2-GGUF
+COHERE_LOCAL_TIMEOUT_MS=120000
+COHERE_DEFAULT_PROVIDER=auto
+```
+
+## Troubleshooting & Tuning Tips
+
+- **`llama-server --embedding` HTTP 400 (`input (...) is too large to process`):** `llama-server` defaults to a physical micro-batch size of `-ub 512`, which rejects `cohere_corpus_index`'s default `chunk_chars: 1600` (~550–600 tokens for Markdown). Launch `llama-server` with `-b 2048 -ub 2048` (or pass a smaller `chunk_chars`, e.g. `1200`).
+- **Reasoning models returning empty `text` with `finish_reason: "length"`:** Models with built-in reasoning (`gemma-4-*`, `medgemma-2-*`, `Qwen3*` thinking) consume 150–300+ reasoning tokens before emitting visible content. Pass `max_tokens: 512` (or higher) on `cohere_chat`.
+- **Cold loads & CPU-offloaded MoE models timing out:** Increase `COHERE_LOCAL_TIMEOUT_MS` (default `120000` ms, range `1000`–`600000` ms).
 
 ## Recommended Hybrid Pattern (Maximum Trial ROI)
 

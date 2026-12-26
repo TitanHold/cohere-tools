@@ -566,7 +566,7 @@ async function run() {
     // Unsupported protocolVersion falls back to negotiated default
     assert.equal(init.protocolVersion, "2025-03-26");
     assert.equal(init.serverInfo.name, "cohere-tools");
-    assert.equal(init.serverInfo.version, "1.2.1");
+    assert.equal(init.serverInfo.version, "1.2.2");
     client.notify("notifications/initialized");
 
     const ping = await client.request("ping");
@@ -1018,6 +1018,8 @@ async function run() {
     await localClient.request("initialize", { protocolVersion: "2025-03-26" });
     localClient.notify("notifications/initialized");
     assert.equal(parseToolJson(await localClient.callTool("cohere_budget_status")).api_key_configured, false);
+    const defaultBackends = parseToolJson(await localClient.callTool("cohere_backends_status", { probe: false }));
+    assert.equal(defaultBackends.local.timeout_ms, 120000, "Default local timeout must be 120000ms");
 
     const localChat = parseToolJson(
       await localClient.callTool("cohere_chat", {
@@ -1058,6 +1060,55 @@ async function run() {
     assert.match(oobErr.content[0].text, /Invalid rerank result index/);
     assert.equal(localClient.getStderr(), "");
     await localClient.close();
+
+    // 6b. Configurable COHERE_LOCAL_TIMEOUT_MS (custom timeout trigger + validation)
+    const timeoutClient = createMcpClient({
+      dataDir: path.join(tempRoot, "timeout-ok"),
+      env: {
+        COHERE_API_BASE: mock.url,
+        COHERE_API_KEY: "local",
+        COHERE_LOCAL_API_BASE: mockLocal.url,
+        COHERE_LOCAL_TIMEOUT_MS: "1000",
+      },
+    });
+    await timeoutClient.request("initialize", { protocolVersion: "2025-03-26" });
+    timeoutClient.notify("notifications/initialized");
+    const customBackends = parseToolJson(await timeoutClient.callTool("cohere_backends_status", { probe: false }));
+    assert.equal(customBackends.local.timeout_ms, 1000);
+    mockLocal.setBehavior({
+      overrideOnce: (_req, res) => {
+        const timer = setTimeout(() => {
+          if (!res.destroyed && !res.writableEnded) {
+            res.setHeader("Content-Type", "application/json");
+            res.end(JSON.stringify({ id: "slow-1", choices: [{ message: { content: "too late" } }] }));
+          }
+        }, 1300);
+        res.on("close", () => clearTimeout(timer));
+      },
+    });
+    const slowErr = await timeoutClient.callTool("cohere_chat", { provider: "local", prompt: "slow" });
+    assert.equal(slowErr.isError, true);
+    assert.match(slowErr.content[0].text, /timed out after 1000ms/i);
+    assert.equal(timeoutClient.getStderr(), "");
+    await timeoutClient.close();
+
+    for (const badTimeout of ["abc", "500"]) {
+      const badTimeoutClient = createMcpClient({
+        dataDir: path.join(tempRoot, `timeout-bad-${badTimeout}`),
+        env: {
+          COHERE_API_BASE: mock.url,
+          COHERE_API_KEY: "local",
+          COHERE_LOCAL_API_BASE: mockLocal.url,
+          COHERE_LOCAL_TIMEOUT_MS: badTimeout,
+        },
+      });
+      await badTimeoutClient.request("initialize", { protocolVersion: "2025-03-26" });
+      badTimeoutClient.notify("notifications/initialized");
+      const badErr = await badTimeoutClient.callTool("cohere_backends_status", { probe: false });
+      assert.equal(badErr.isError, true);
+      assert.match(badErr.content[0].text, /Invalid COHERE_LOCAL_TIMEOUT_MS/i);
+      await badTimeoutClient.close();
+    }
 
     // 7. Fallback server tests: Ollama /api/tags + Infinity /rerank, /embeddings, /models 404 fallbacks
     const fbClient = createMcpClient({
@@ -1184,7 +1235,7 @@ async function run() {
     assert.equal(noKeyErr.isError, true);
     await noKeyClient.close();
 
-    console.log("ALL v1.2.1 HARDENED SMOKE TESTS PASSED");
+    console.log("ALL v1.2.2 HARDENED SMOKE TESTS PASSED");
     console.log(
       JSON.stringify(
         {

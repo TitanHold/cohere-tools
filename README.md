@@ -1,6 +1,6 @@
 # Cohere Tools (`cohere-tools`)
 
-Trial-safe [Cohere v2 API](https://docs.cohere.com/) and local OpenAI/rerank integration for Google Antigravity with zero-dependency local folder indexing, named BM25 corpora, and hybrid RRF retrieval. Pairs a Node.js stdio MCP server (`cohere-tools_cohere`) with a progressive-disclosure `cohere-retrieval` skill so you can stretch a Cohere Trial key or run fully offline against external local model managers (`llama-swap` + `llama-server`, Ollama, GPUStack, LocalAI, LM Studio, Infinity, vLLM).
+Trial-safe [Cohere v2 API](https://docs.cohere.com/) and local OpenAI/rerank integration for Google Antigravity with zero-dependency local folder indexing, named BM25 corpora, and hybrid RRF retrieval. Pairs a Node.js stdio MCP server (`cohere-tools_cohere`) with a progressive-disclosure `cohere-retrieval` skill so you can stretch a Cohere Trial key or run fully offline against external local model managers (`llama-swap` + `llama-server`, Unsloth Studio, Ollama, GPUStack, LocalAI, LM Studio, Infinity, vLLM).
 
 ## Prerequisites
 
@@ -65,7 +65,7 @@ Environment variables:
 - **Cloud:** `COHERE_API_KEY`, `COHERE_API_BASE` (default `https://api.cohere.com`), `COHERE_MONTHLY_CALL_CAP` (default `950`, `0` blocks all cloud calls; soft warning at `800` or `80%`).
 - **Routing:** `COHERE_DEFAULT_PROVIDER` (`cohere` | `local` | `auto`, default `cohere`).
 - **Security / Cache:** `COHERE_ALLOWED_ROOTS` (optional path-delimited allowlist for `cohere_corpus_index`), `COHERE_EMBED_CACHE_MAX_ENTRIES` (default `25000`).
-- **Local:** `COHERE_LOCAL_API_BASE`, `COHERE_LOCAL_CHAT_BASE`, `COHERE_LOCAL_EMBED_BASE`, `COHERE_LOCAL_RERANK_BASE`, `COHERE_LOCAL_API_KEY`, `COHERE_LOCAL_CHAT_MODEL` (`command-r7b`), `COHERE_LOCAL_EMBED_MODEL` (`bge-m3`), `COHERE_LOCAL_RERANK_MODEL` (`bge-reranker-v2-m3`).
+- **Local:** `COHERE_LOCAL_API_BASE`, `COHERE_LOCAL_CHAT_BASE`, `COHERE_LOCAL_EMBED_BASE`, `COHERE_LOCAL_RERANK_BASE`, `COHERE_LOCAL_API_KEY`, `COHERE_LOCAL_CHAT_MODEL` (`command-r7b`), `COHERE_LOCAL_EMBED_MODEL` (`bge-m3`), `COHERE_LOCAL_RERANK_MODEL` (`bge-reranker-v2-m3`), `COHERE_LOCAL_TIMEOUT_MS` (`120000`, range `1000`–`600000`).
 
 ## Development & Testing
 
