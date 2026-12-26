@@ -86,6 +86,18 @@ agy plugin validate --strict .
 - Cohere Trial keys are capped at **1,000 API calls/month** (`20 RPM` Command, `10 RPM` Rerank, `2,000 text inputs/min` Embed) and intended for **non-commercial evaluation and prototyping only**.
 - Review Cohere's current trial-tier data usage terms before sending sensitive, proprietary, or regulated content; route sensitive workloads to `provider: "local"`.
 
+## SHA-256 Git Object Format (`Git 2.41+`)
+
+> [!IMPORTANT]
+> This repository uses **`sha256` Git object format** (`git rev-parse --show-object-format` outputs `sha256`). Ensure **Git 2.41+** is installed before cloning or contributing; commit hashes are `64`-character hexadecimal SHA-256 digests.
+
+## Documentation & Governance
+
+- [AGENTS.md](AGENTS.md) — Workspace rules, Trial budget/privacy guardrails, and version-parity invariants.
+- [SECURITY.md](SECURITY.md) — Vulnerability reporting (`security@titanhold.ca` / GitHub Private Vulnerability Reporting) and built-in security controls.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Contributor workflow, local verification commands, and CI overview.
+- [CHANGELOG.md](CHANGELOG.md) — Release history.
+
 ## License
 
 [MIT](LICENSE) — Copyright (c) 2026 Andrew D. Paolucci (TitanHold).
