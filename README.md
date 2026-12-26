@@ -33,15 +33,15 @@ For local model setup (open-weight `command-r7b` / `aya-expanse` / `north-mini-c
 
 | Tool | Backend(s) | Purpose |
 | :--- | :--- | :--- |
-| `cohere_budget_status` | Local only (0 calls) | Inspect current UTC month cloud call usage, `local_calls` counts, remaining cap, warning state, cache stats, saved corpora count, default provider, and local endpoint summary. |
-| `cohere_backends_status` | Local probe (0 cloud calls) | Show cloud + per-capability local config and probe configured local `/v1/models` (or Ollama `/api/tags`) endpoints to list live models. |
-| `cohere_corpus_index` | Local default (0 calls; optional cloud/local `/embed`) | Walk and chunk a local folder into a named corpus under `${PLUGIN_DATA}/corpora/` with line-aware overlap and incremental file reuse. Set `embed: true` and optional `embed_provider`. |
-| `cohere_corpus_search` | Local BM25 + optional cloud/local embed & rerank | Query a saved corpus with `bm25`, `bm25_rerank` (default), `hybrid` (BM25 + Embed + RRF), or `semantic` mode, plus `path_prefix`, `embed_provider`, and `rerank_provider`. |
+| `cohere_budget_status` | Local only (0 calls) | Inspect current UTC month cloud call usage, `local_calls` counts, `last_call_at` / `last_local_call_at`, remaining cap, warning state, cache stats, saved corpora count, default provider, and local endpoint summary. |
+| `cohere_backends_status` | Local probe (0 cloud calls) | Show cloud + per-capability local config and probe configured local `/v1/models` (or Ollama `/api/tags`) endpoints to list live `models` and `model_details` metadata. |
+| `cohere_corpus_index` | Local default (0 calls; optional cloud/local `/embed`) | Walk and chunk a local folder into a named corpus under `${PLUGIN_DATA}/corpora/` with line-aware overlap and incremental file reuse. Set `embed: true` and optional `embed_provider`; reports `cloud_api_calls` and `local_api_calls` alongside `api_calls`. |
+| `cohere_corpus_search` | Local BM25 + optional cloud/local embed & rerank | Query a saved corpus with `bm25`, `bm25_rerank` (default), `hybrid` (BM25 + Embed + RRF), or `semantic` mode, plus `path_prefix`, `embed_provider`, and `rerank_provider`; reports `cloud_api_calls` and `local_api_calls` alongside `api_calls`. |
 | `cohere_corpus_manage` | Local only (0 calls) | `list`, `info` (extension breakdown + cached chunk count), or `delete` saved corpora. |
 | `cohere_rerank` | Cohere `/v2/rerank` or local `/v1/rerank` (`/rerank`) | Rerank candidate strings or `{ text, id?, source? }` objects using `rerank-v3.5` (cloud) or `bge-reranker-v2-m3` (local). |
-| `cohere_embed` | Cohere `/v2/embed` or local `/v1/embeddings` | Generate float vectors in batches of up to 96 uncached texts with automatic provider-namespaced SHA-256 disk caching. |
-| `cohere_embed_search` | Cloud/local embed (+ optional cloud/local rerank) | Cached semantic cosine search over ad-hoc candidate documents, supporting split `embed_provider` and `rerank_provider`. |
-| `cohere_chat` | Cohere `/v2/chat` or local `/v1/chat/completions` | Single-shot grounded chat/citation checks, translation, or concise second opinions via `command-a-03-2025` (cloud) or `command-r7b` / `aya-expanse` (local). |
+| `cohere_embed` | Cohere `/v2/embed` or local `/v1/embeddings` | Generate float vectors in batches of up to 96 uncached texts with automatic provider-namespaced SHA-256 disk caching; exposes `served_model` / `model_mismatch` on local calls and `cloud_api_calls` / `local_api_calls` alongside `api_calls`. |
+| `cohere_embed_search` | Cloud/local embed (+ optional cloud/local rerank) | Cached semantic cosine search over ad-hoc candidate documents, supporting split `embed_provider` and `rerank_provider`, plus `cloud_api_calls` and `local_api_calls` alongside `api_calls`. |
+| `cohere_chat` | Cohere `/v2/chat` or local `/v1/chat/completions` | Single-shot grounded chat/citation checks (`strict_grounding` default `true`, XML `<document id="...">` wrapping, `citations_mode`, extracted local `citations`), optional `include_reasoning` (default `false`), `served_model`/`model_mismatch`, `truncated`/`warnings`, translation, or concise second opinions via `command-a-03-2025` (cloud) or `command-r7b` / `tiny-aya-*` / `aya-expanse` (local). |
 
 ## Corpus Search Modes
 
@@ -56,7 +56,7 @@ For local model setup (open-weight `command-r7b` / `aya-expanse` / `north-mini-c
 
 Persistent state is written atomically inside `${PLUGIN_DATA}` (or `--data-dir` / fallback `~/.gemini/antigravity/plugin-data/cohere-tools`):
 
-- `usage-ledger.json` — UTC monthly (`YYYY-MM`) cloud counters (`total_calls`, `endpoints`), separate `local_calls` counters, `cache_hits`, and `last_call_at`.
+- `usage-ledger.json` — UTC monthly (`YYYY-MM`) cloud counters (`total_calls`, `endpoints`), separate `local_calls` counters, `cache_hits`, `last_call_at` (cloud), and `last_local_call_at` (local).
 - `embed-cache.json` — Compact SHA-256 cache keyed by `model\0input_type\0text` (cloud) or `local\0model\0input_type\0text` (local), plus `\0trunc=<mode>` when `truncate` is set, so vector spaces never collide. Bounded by `COHERE_EMBED_CACHE_MAX_ENTRIES` (default `25000`, `0` = unlimited).
 - `corpora/<corpus_name>.json` — Named local corpora with file metadata (`size`, `mtime_ms`, `sha256`), forward-slash relative `source` paths, and 1-based `start_line`/`end_line` chunks.
 

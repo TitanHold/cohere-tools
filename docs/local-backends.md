@@ -1,4 +1,4 @@
-# Local Backends Guide (`cohere-tools` v1.2.2)
+# Local Backends Guide (`cohere-tools` v1.3.0)
 
 `cohere-tools` can route `chat`, `embed`, and `rerank` independently between **Cohere Cloud v2** and any local **OpenAI-compatible** (`/v1/chat/completions`, `/v1/embeddings`) + **Cohere-compatible rerank** (`/v1/rerank` or `/rerank`) backend.
 
@@ -6,7 +6,7 @@ Local calls are tracked separately under `local_calls` in `usage-ledger.json`, n
 
 ## Which Cohere Models Run Locally?
 
-- **Open-weight (local via GGUF / Hugging Face):** `north-mini-code-1.0` (30B/3B MoE, Apache 2.0), `command-r7b`, `tiny-aya-*` (3.35B, 70 languages), `aya-expanse` (8B / 32B), `aya-23`, `command-r` (35B), `command-r-plus` (104B), and `command-a` (111B). Review each Hugging Face model card's license before commercial use.
+- **Open-weight (local via GGUF / Hugging Face):** `north-mini-code-1.0` (30B/3B MoE, Apache 2.0), `command-r7b`, regional CohereLabs Tiny Aya models (`tiny-aya-global`, `tiny-aya-water`, `tiny-aya-fire`, `tiny-aya-earth` — 3.35B, fast non-reasoning multilingual options on Unsloth Studio / `llama-server`), `aya-expanse` (8B / 32B), `aya-23`, `command-r` (35B), `command-r-plus` (104B), and `command-a` (111B). Review each Hugging Face model card's license before commercial use.
 - **Proprietary (cloud-only):** Cohere Embed (`embed-v4.0`) and Cohere Rerank (`rerank-v3.5`) weights are not publicly released as open weights. Use open-weight drop-ins locally (`bge-m3`, `nomic-embed-text`, `bge-reranker-v2-m3`, `jina-reranker-v2-base-multilingual`), or combine **local embeddings** with **Cohere Cloud Rerank**.
 
 ## Environment Variables
@@ -97,21 +97,27 @@ COHERE_LOCAL_RERANK_MODEL=BAAI/bge-reranker-v2-m3
 
 ### 7. Unsloth Studio (Desktop / Headless API for Chat + Embeddings)
 
-Unsloth Studio (`unsloth studio --api-only -H 127.0.0.1 -p 8888`) exposes `/v1/models`, `/v1/chat/completions`, and `/v1/embeddings` with on-demand model swapping. It does **not** expose `/v1/rerank`, so leave `COHERE_LOCAL_RERANK_BASE` unset to keep Rerank on Cohere Cloud:
+Unsloth Studio (`unsloth studio --api-only -H 127.0.0.1 -p 8888`) exposes `/v1/models`, `/v1/chat/completions`, and `/v1/embeddings` with on-demand model swapping. It does **not** expose `/v1/rerank`, so leave `COHERE_LOCAL_RERANK_BASE` unset to keep Rerank on Cohere Cloud. For fast, non-reasoning multilingual chat, prefer the regional CohereLabs Tiny Aya models (`tiny-aya-global`, `tiny-aya-water`, `tiny-aya-fire`, `tiny-aya-earth`):
 
 ```bash
 COHERE_LOCAL_CHAT_BASE=http://127.0.0.1:8888
 COHERE_LOCAL_EMBED_BASE=http://127.0.0.1:8888
-COHERE_LOCAL_CHAT_MODEL=unsloth/Qwen3.5-4B-MTP-GGUF
+COHERE_LOCAL_CHAT_MODEL=tiny-aya-global
 COHERE_LOCAL_EMBED_MODEL=unsloth/embeddinggemma-2-GGUF
 COHERE_LOCAL_TIMEOUT_MS=120000
 COHERE_DEFAULT_PROVIDER=auto
 ```
 
+### Local Chat Grounding & Model Metadata (`v1.3.0`)
+
+- **`cohere_chat` grounding & diagnostics:** `strict_grounding` defaults to `true`, wrapping `documents` in XML `<document id="...">` tags (clean `key: value` formatting for multi-key object docs), instructing strict refusal when facts are absent, and requesting plain `[id]` citations only (no invented URLs). Responses include `citations_mode` (`"extracted_inline"` | `"native"` | `"none"`), extracted local `citations`, `served_model`, `model_mismatch`, `truncated`, and `warnings`. Pass `include_reasoning: true` (default `false`) to return the `reasoning` string when provided by local reasoning models.
+- **`cohere_backends_status` metadata:** Probes return a `model_details` map alongside `models: string[]` containing `loaded`, `quant`, `owned_by`, `native_context_length`, `max_context_length`, `capabilities`, `status`, and `size_bytes` when exposed by the server.
+
 ## Troubleshooting & Tuning Tips
 
 - **`llama-server --embedding` HTTP 400 (`input (...) is too large to process`):** `llama-server` defaults to a physical micro-batch size of `-ub 512`, which rejects `cohere_corpus_index`'s default `chunk_chars: 1600` (~550–600 tokens for Markdown). Launch `llama-server` with `-b 2048 -ub 2048` (or pass a smaller `chunk_chars`, e.g. `1200`).
-- **Reasoning models returning empty `text` with `finish_reason: "length"`:** Models with built-in reasoning (`gemma-4-*`, `medgemma-2-*`, `Qwen3*` thinking) consume 150–300+ reasoning tokens before emitting visible content. Pass `max_tokens: 512` (or higher) on `cohere_chat`.
+- **Reasoning models returning empty `text` with `finish_reason: "length"`:** Models with built-in reasoning (`gemma-4-*`, `medgemma-2-*`, `Qwen3*` thinking) consume 150–300+ reasoning tokens before emitting visible content. In `v1.3.0`, `cohere_chat` sets `truncated: true` and appends a reasoning-token exhaustion hint to `warnings`. Pass `max_tokens: 512` (or higher), set `include_reasoning: true` to inspect reasoning text, or switch to a fast non-reasoning model such as `tiny-aya-global` / `tiny-aya-water` / `tiny-aya-fire` / `tiny-aya-earth`.
+- **`model_mismatch: true` on `cohere_chat` / `cohere_embed`:** Indicates the local server fell back to a different `served_model` than requested (note that `llama-server` full `.gguf` paths with a matching basename do **not** trigger a mismatch). Check `cohere_backends_status` (`models` and `model_details`) for exact available model IDs.
 - **Cold loads & CPU-offloaded MoE models timing out:** Increase `COHERE_LOCAL_TIMEOUT_MS` (default `120000` ms, range `1000`–`600000` ms).
 
 ## Recommended Hybrid Pattern (Maximum Trial ROI)

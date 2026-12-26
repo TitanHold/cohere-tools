@@ -190,7 +190,29 @@ function startMockLocalServer() {
           res.end(
             JSON.stringify({
               object: "list",
-              data: [{ id: "command-r7b" }, { id: "bge-m3" }, { id: "bge-reranker-v2-m3" }],
+              data: [
+                {
+                  id: "command-r7b",
+                  owned_by: "cohere-local",
+                  loaded: true,
+                  quant: "Q8_0",
+                  native_context_length: 8192,
+                  max_context_length: 16384,
+                  capabilities: ["chat", "tools"],
+                  status: "loaded",
+                  size_bytes: 7500000000,
+                },
+                {
+                  id: "bge-m3",
+                  owned_by: "baai",
+                  loaded: false,
+                  capabilities: ["embeddings"],
+                },
+                {
+                  id: "bge-reranker-v2-m3",
+                  owned_by: "baai",
+                },
+              ],
             }),
           );
           return;
@@ -201,13 +223,14 @@ function startMockLocalServer() {
           res.end(
             JSON.stringify({
               id: "local-ch-1",
+              model: body.model,
               choices: [
                 {
                   index: 0,
                   finish_reason: "stop",
                   message: {
                     role: "assistant",
-                    content: `Local response model=${body.model} grounded=${sysContent.length > 0} unwrapped=${sysContent.includes("[spec-1] Rotate tokens hourly.")}`,
+                    content: `Local response model=${body.model} grounded=${sysContent.length > 0} unwrapped=${sysContent.includes('<document id="spec-1">\nRotate tokens hourly.\n</document>')}`,
                   },
                 },
               ],
@@ -293,7 +316,18 @@ function startMockFallbackServer() {
       res.setHeader("Content-Type", "application/json");
 
       if (req.url === "/api/tags" && req.method === "GET") {
-        res.end(JSON.stringify({ models: [{ name: "aya-expanse:8b" }, { name: "command-r7b:latest" }] }));
+        res.end(
+          JSON.stringify({
+            models: [
+              {
+                name: "aya-expanse:8b",
+                size: 5100000000,
+                details: { quantization_level: "Q4_K_M", family: "command-r" },
+              },
+              { name: "command-r7b:latest", size: 4200000000 },
+            ],
+          }),
+        );
         return;
       }
       if (req.url === "/rerank" && req.method === "POST") {
@@ -566,7 +600,7 @@ async function run() {
     // Unsupported protocolVersion falls back to negotiated default
     assert.equal(init.protocolVersion, "2025-03-26");
     assert.equal(init.serverInfo.name, "cohere-tools");
-    assert.equal(init.serverInfo.version, "1.2.2");
+    assert.equal(init.serverInfo.version, "1.3.0");
     client.notify("notifications/initialized");
 
     const ping = await client.request("ping");
@@ -623,6 +657,8 @@ async function run() {
     assert.equal(status0.soft_warning_threshold, 800);
     assert.equal(status0.corpora_count, 0);
     assert.equal(status0.api_key_configured, true);
+    assert.equal(status0.last_call_at, null);
+    assert.equal(status0.last_local_call_at, null);
     assert.equal(mock.requests.length, 0);
 
     // Rerank with metadata preservation + verify X-Client-Name header
@@ -682,6 +718,8 @@ async function run() {
       }),
     );
     assert.equal(embed1.api_calls, 1);
+    assert.equal(embed1.cloud_api_calls, 1);
+    assert.equal(embed1.local_api_calls, 0);
     assert.equal(embed1.cache_hits, 0);
     assert.equal(embed1.dimension, 4);
     assert.equal(embed1.vectors.length, 3);
@@ -717,6 +755,8 @@ async function run() {
       }),
     );
     assert.equal(embed2.api_calls, 0);
+    assert.equal(embed2.cloud_api_calls, 0);
+    assert.equal(embed2.local_api_calls, 0);
     assert.equal(embed2.cache_hits, 3);
     assert.equal(embed2.vectors, undefined);
     assert.equal(mock.requests.length, reqCountBeforeEmbed2);
@@ -726,6 +766,9 @@ async function run() {
       await client.callTool("cohere_embed_search", { query: "abc", documents: [] }),
     );
     assert.equal(emptySearch.rerank_model, null);
+    assert.equal(emptySearch.api_calls, 0);
+    assert.equal(emptySearch.cloud_api_calls, 0);
+    assert.equal(emptySearch.local_api_calls, 0);
 
     // Embed search with rerank: true (docs already cached -> 1 embed for s4 + 1 query + 1 rerank)
     const searchOut = parseToolJson(
@@ -745,12 +788,18 @@ async function run() {
     assert.equal(searchOut.reranked, true);
     assert.equal(searchOut.cache_hits, 3);
     assert.equal(searchOut.api_calls, 3);
+    assert.equal(searchOut.cloud_api_calls, 3);
+    assert.equal(searchOut.local_api_calls, 0);
     assert.equal(searchOut.results.length, 2);
     assert.equal(searchOut.results[0].id, "s1");
 
-    // Chat with grounding document + bad temperature validation
+    // Chat with grounding document + bad temperature / boolean flag validation
     const badTemp = await client.callTool("cohere_chat", { prompt: "x", temperature: -1 });
     assert.equal(badTemp.isError, true);
+    const badStrict = await client.callTool("cohere_chat", { prompt: "x", strict_grounding: "yes" });
+    assert.equal(badStrict.isError, true);
+    const badInclReas = await client.callTool("cohere_chat", { prompt: "x", include_reasoning: 1 });
+    assert.equal(badInclReas.isError, true);
     const chatOut = parseToolJson(
       await client.callTool("cohere_chat", {
         prompt: "Verify the auth flow summary.",
@@ -760,6 +809,36 @@ async function run() {
     );
     assert.match(chatOut.text, /command-a-03-2025/);
     assert.equal(chatOut.citations.length, 1);
+    assert.equal(chatOut.citations_mode, "native");
+    assert.equal(chatOut.truncated, false);
+
+    // Cloud chat without docs -> citations_mode: "none"
+    const chatNoDocs = parseToolJson(
+      await client.callTool("cohere_chat", { prompt: "Plain question." }),
+    );
+    assert.equal(chatNoDocs.citations_mode, "none");
+    assert.equal(chatNoDocs.truncated, false);
+
+    // Cloud chat MAX_TOKENS -> truncated: true + warnings
+    mock.setBehavior({
+      overrideOnce: (_req, res) => {
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            id: "ch-mock-trunc",
+            finish_reason: "MAX_TOKENS",
+            message: { role: "assistant", content: [{ type: "text", text: "Cut off mid-sent" }] },
+            usage: { billed_units: { input_tokens: 5, output_tokens: 10 } },
+          }),
+        );
+      },
+    });
+    const chatTruncCloud = parseToolJson(
+      await client.callTool("cohere_chat", { prompt: "Long answer." }),
+    );
+    assert.equal(chatTruncCloud.truncated, true);
+    assert.ok(Array.isArray(chatTruncCloud.warnings) && chatTruncCloud.warnings.length > 0);
+    assert.ok(chatTruncCloud.warnings.some((w) => /truncat|max_tokens/i.test(w)));
 
     // Corpus indexing (embed: false -> 0 calls), secret file skipped, max_file_bytes skipped, binary skipped, empty file indexed
     const reqBeforeIndex = mock.requests.length;
@@ -773,6 +852,8 @@ async function run() {
       }),
     );
     assert.equal(indexRes.api_calls, 0);
+    assert.equal(indexRes.cloud_api_calls, 0);
+    assert.equal(indexRes.local_api_calls, 0);
     assert.equal(indexRes.embedded, false);
     assert.equal(indexRes.files_indexed, 4); // auth-guide.md, cookies.txt, empty.txt, cache.ts
     assert.equal(indexRes.files_skipped_binary, 1);
@@ -844,6 +925,8 @@ async function run() {
       }),
     );
     assert.equal(unicodeOut.api_calls, 0);
+    assert.equal(unicodeOut.cloud_api_calls, 0);
+    assert.equal(unicodeOut.local_api_calls, 0);
     assert.ok(unicodeOut.results.length >= 1);
     assert.equal(unicodeOut.results[0].source, "docs/auth-guide.md");
 
@@ -897,6 +980,8 @@ async function run() {
     assert.equal(semOut.mode, "semantic");
     assert.equal(semOut.reranked, false);
     assert.equal(semOut.api_calls, 2);
+    assert.equal(semOut.cloud_api_calls, 2);
+    assert.equal(semOut.local_api_calls, 0);
     assert.equal(semOut.results.length, 2);
 
     // Clean delete
@@ -999,9 +1084,31 @@ async function run() {
       }),
     );
     assert.equal(cEmb.api_calls, 1);
+    assert.equal(cEmb.cloud_api_calls, 1);
+    assert.equal(cEmb.local_api_calls, 0);
     assert.equal(lEmb.api_calls, 1, "Local provider must NOT reuse cloud cache entry for identical model/text");
+    assert.equal(lEmb.cloud_api_calls, 0);
+    assert.equal(lEmb.local_api_calls, 1);
     assert.equal(lEmb.cache_hits, 0);
     assert.equal(parseToolJson(await sharedClient.callTool("cohere_budget_status")).cache.entries, 2);
+
+    // last_local_call_at must update on local calls without clobbering cloud last_call_at
+    const statusAfterCloudThenLocal = parseToolJson(await sharedClient.callTool("cohere_budget_status"));
+    assert.ok(statusAfterCloudThenLocal.last_call_at, "last_call_at must be set after cloud call");
+    assert.ok(statusAfterCloudThenLocal.last_local_call_at, "last_local_call_at must be set after local call");
+    const savedCloudCallAt = statusAfterCloudThenLocal.last_call_at;
+    const savedLocalCallAt = statusAfterCloudThenLocal.last_local_call_at;
+    await new Promise((r) => setTimeout(r, 25));
+    parseToolJson(
+      await sharedClient.callTool("cohere_chat", {
+        provider: "local",
+        model: "command-r7b",
+        prompt: "Ping local timestamp check",
+      }),
+    );
+    const statusAfterSecondLocal = parseToolJson(await sharedClient.callTool("cohere_budget_status"));
+    assert.equal(statusAfterSecondLocal.last_call_at, savedCloudCallAt, "local call must NOT clobber cloud last_call_at");
+    assert.ok(statusAfterSecondLocal.last_local_call_at >= savedLocalCallAt, "last_local_call_at must remain populated/updated");
     await sharedClient.close();
 
     // 6. Local backend tests (sentinel COHERE_API_KEY="local", cap=0, /v1-suffixed URL, doc unwrap, rerank sort/slice + invalid index)
@@ -1030,8 +1137,340 @@ async function run() {
     );
     assert.equal(localChat.provider, "local");
     assert.match(localChat.text, /grounded=true unwrapped=true/);
+    assert.equal(localChat.citations_mode, "extracted_inline");
+    assert.equal(localChat.truncated, false);
     assert.equal(localChat.budget.total_calls, 0);
     assert.equal(localChat.budget.local_calls.chat, 1);
+    assert.equal(localChat.budget.last_call_at, null, "local-only call must leave cloud last_call_at null");
+    assert.ok(localChat.budget.last_local_call_at, "local call must populate last_local_call_at");
+
+    // v1.3.0: Verify model_details in cohere_backends_status (preserves flat models: string[])
+    const localBackendsProbed = parseToolJson(await localClient.callTool("cohere_backends_status", { probe: true }));
+    const localProbeKey = `${mockLocal.url}/v1`;
+    const localProbe = localBackendsProbed.probes[localProbeKey] || localBackendsProbed.probes[mockLocal.url];
+    assert.ok(localProbe && localProbe.reachable, "Expected reachable probe entry for mockLocal");
+    assert.deepEqual(localProbe.models, ["command-r7b", "bge-m3", "bge-reranker-v2-m3"]);
+    assert.ok(localProbe.model_details && typeof localProbe.model_details === "object", "model_details must be present");
+    assert.equal(localProbe.model_details["command-r7b"].loaded, true);
+    assert.equal(localProbe.model_details["command-r7b"].quant, "Q8_0");
+    assert.equal(localProbe.model_details["command-r7b"].native_context_length, 8192);
+    assert.equal(localProbe.model_details["command-r7b"].max_context_length, 16384);
+    assert.deepEqual(localProbe.model_details["command-r7b"].capabilities, ["chat", "tools"]);
+    assert.equal(localProbe.model_details["command-r7b"].size_bytes, 7500000000);
+    assert.equal(localProbe.model_details["command-r7b"].owned_by, "cohere-local");
+    assert.equal(localProbe.model_details["bge-m3"].loaded, false);
+
+    // v1.3.0: strict_grounding default (true), multi-key object doc formatting, XML wrapping, ID quote sanitization
+    const badLocalStrict = await localClient.callTool("cohere_chat", {
+      provider: "local",
+      prompt: "test",
+      strict_grounding: "false",
+    });
+    assert.equal(badLocalStrict.isError, true);
+    const localReqIdxBefore = mockLocal.requests.length;
+    parseToolJson(
+      await localClient.callTool("cohere_chat", {
+        provider: "local",
+        model: "command-r7b",
+        prompt: "Check docs",
+        documents: [
+          { id: "str-1", data: "Plain string body." },
+          { id: "txt-1", data: { text: "Single text key body." } },
+          { id: "multi-1", data: { title: "Auth Spec", owner: "sec-team", meta: { tier: 1 } } },
+          { id: 'q"1', data: "Quoted ID doc." },
+        ],
+      }),
+    );
+    const capturedStrictReq = mockLocal.requests[localReqIdxBefore];
+    const capturedStrictSys = capturedStrictReq.body.messages[0].content;
+    assert.match(capturedStrictSys, /Answer ONLY using the reference documents below/i);
+    assert.match(capturedStrictSys, /never invent URLs or Markdown links/i);
+    assert.ok(capturedStrictSys.includes('<document id="str-1">\nPlain string body.\n</document>'));
+    assert.ok(capturedStrictSys.includes('<document id="txt-1">\nSingle text key body.\n</document>'));
+    assert.ok(
+      capturedStrictSys.includes(
+        '<document id="multi-1">\ntitle: Auth Spec\nowner: sec-team\nmeta: {"tier":1}\n</document>',
+      ),
+    );
+    assert.ok(!capturedStrictSys.includes('<document id="q"1">'), "Unescaped quote must not appear in document id attribute");
+    assert.ok(capturedStrictSys.includes("Quoted ID doc."));
+
+    // v1.3.0: strict_grounding: false relaxes instruction
+    const localReqIdxNonStrict = mockLocal.requests.length;
+    parseToolJson(
+      await localClient.callTool("cohere_chat", {
+        provider: "local",
+        model: "command-r7b",
+        prompt: "Check docs",
+        strict_grounding: false,
+        documents: [{ id: "spec-1", data: "Rotate tokens hourly." }],
+      }),
+    );
+    const capturedNonStrictSys = mockLocal.requests[localReqIdxNonStrict].body.messages[0].content;
+    assert.match(capturedNonStrictSys, /Use the reference documents below to ground your response/i);
+    assert.ok(!/Answer ONLY using the reference documents below/i.test(capturedNonStrictSys));
+    assert.match(capturedNonStrictSys, /never invent URLs or Markdown links/i);
+
+    // v1.3.0: Local chat without docs -> citations_mode: "none"
+    const localNoDocs = parseToolJson(
+      await localClient.callTool("cohere_chat", {
+        provider: "local",
+        model: "command-r7b",
+        prompt: "No docs here",
+      }),
+    );
+    assert.equal(localNoDocs.citations_mode, "none");
+    assert.deepEqual(localNoDocs.citations, []);
+
+    // v1.3.0: extractLocalCitations matches [id], (id), [id: id], and (id: id), ignores unknown/wrong-case IDs and fabricated Markdown/URL links
+    mockLocal.setBehavior({
+      overrideOnce: (_req, res, body) => {
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            id: "local-cite-1",
+            model: body.model,
+            choices: [
+              {
+                index: 0,
+                finish_reason: "stop",
+                message: {
+                  role: "assistant",
+                  content:
+                    "Rotate tokens hourly [spec-1] and follow policy (multi-1). Also [id: spec-1], [ID: multi-1], and (id: spec-1). Ignore [fake-id], [id: fake-id], [id: SPEC-1], [spec-1](https://evil.example/x), [id: spec-1](https://evil.example/y), and https://example.com/[multi-1]. Repeat [spec-1].",
+                },
+              },
+            ],
+            usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 },
+          }),
+        );
+      },
+    });
+    const localCited = parseToolJson(
+      await localClient.callTool("cohere_chat", {
+        provider: "local",
+        model: "command-r7b",
+        prompt: "Cite sources",
+        documents: [
+          { id: "spec-1", data: "Rotate tokens hourly." },
+          { id: "multi-1", data: { policy: "MFA required" } },
+        ],
+      }),
+    );
+    assert.equal(localCited.citations_mode, "extracted_inline");
+    assert.ok(Array.isArray(localCited.citations) && localCited.citations.length >= 5);
+    const citedIds = new Set(localCited.citations.map((c) => c.sources[0].id));
+    const citedTexts = new Set(localCited.citations.map((c) => c.text));
+    assert.ok(citedIds.has("spec-1"), "Should extract spec-1");
+    assert.ok(citedIds.has("multi-1"), "Should extract multi-1");
+    assert.ok(citedTexts.has("[spec-1]"), "Should extract [spec-1]");
+    assert.ok(citedTexts.has("(multi-1)"), "Should extract (multi-1)");
+    assert.ok(citedTexts.has("[id: spec-1]"), "Should extract [id: spec-1]");
+    assert.ok(citedTexts.has("[ID: multi-1]"), "Should extract [ID: multi-1]");
+    assert.ok(citedTexts.has("(id: spec-1)"), "Should extract (id: spec-1)");
+    assert.ok(!citedIds.has("fake-id"), "Must ignore unknown [fake-id] and [id: fake-id]");
+    assert.ok(!citedIds.has("SPEC-1"), "Must preserve exact case on document ID");
+    // Ensure markdown links were not extracted as citations
+    const mdLinkIdx = localCited.text.indexOf("[spec-1](https://evil.example/x)");
+    assert.ok(
+      !localCited.citations.some((c) => c.start === mdLinkIdx),
+      "Must ignore Markdown link [spec-1](https://...)",
+    );
+    const mdLinkIdIdx = localCited.text.indexOf("[id: spec-1](https://evil.example/y)");
+    assert.ok(
+      !localCited.citations.some((c) => c.start === mdLinkIdIdx),
+      "Must ignore Markdown link [id: spec-1](https://...)",
+    );
+    const urlIdx = localCited.text.indexOf("https://example.com/[multi-1]");
+    assert.ok(
+      !localCited.citations.some((c) => c.start >= urlIdx && c.start < urlIdx + "https://example.com/[multi-1]".length),
+      "Must ignore ID inside URL",
+    );
+    for (let i = 1; i < localCited.citations.length; i += 1) {
+      assert.ok(localCited.citations[i].start >= localCited.citations[i - 1].start, "Citations must be sorted by start");
+    }
+
+    // v1.3.0: served_model & model_mismatch: true + warning when backend returns different model
+    mockLocal.setBehavior({
+      overrideOnce: (_req, res) => {
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            id: "local-mismatch-1",
+            model: "fallback-other-model",
+            choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "hi" } }],
+          }),
+        );
+      },
+    });
+    const chatMismatch = parseToolJson(
+      await localClient.callTool("cohere_chat", {
+        provider: "local",
+        model: "CohereLabs/nonexistent-model-xyz",
+        prompt: "hi",
+      }),
+    );
+    assert.equal(chatMismatch.served_model, "fallback-other-model");
+    assert.equal(chatMismatch.model_mismatch, true);
+    assert.ok(Array.isArray(chatMismatch.warnings) && chatMismatch.warnings.some((w) => /fallback-other-model|mismatch/i.test(w)));
+
+    // v1.3.0: No false model_mismatch when llama-server returns full Windows .gguf path with matching basename
+    mockLocal.setBehavior({
+      overrideOnce: (_req, res) => {
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            id: "local-gguf-path",
+            model: "C:\\models\\tiny-aya-global-q8_0.gguf",
+            choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+          }),
+        );
+      },
+    });
+    const chatGgufPath = parseToolJson(
+      await localClient.callTool("cohere_chat", {
+        provider: "local",
+        model: "tiny-aya-global-q8_0.gguf",
+        prompt: "hi",
+      }),
+    );
+    assert.equal(chatGgufPath.served_model, "C:\\models\\tiny-aya-global-q8_0.gguf");
+    assert.ok(!chatGgufPath.model_mismatch, "Full Windows .gguf path with matching basename must NOT flag model_mismatch");
+    assert.ok(!(chatGgufPath.warnings || []).some((w) => /mismatch/i.test(w)));
+
+    // v1.3.0: served_model & model_mismatch on local cohere_embed
+    mockLocal.setBehavior({
+      overrideOnce: (_req, res, body) => {
+        res.setHeader("Content-Type", "application/json");
+        const inputs = Array.isArray(body.input) ? body.input : [];
+        res.end(
+          JSON.stringify({
+            object: "list",
+            model: "wrong-embed-model",
+            data: inputs.map((t, index) => ({ object: "embedding", index, embedding: deterministicVector(String(t)) })),
+          }),
+        );
+      },
+    });
+    const embedMismatch = parseToolJson(
+      await localClient.callTool("cohere_embed", {
+        provider: "local",
+        model: "expected-embed-model",
+        texts: ["mismatch embed text unique"],
+        include_vectors: false,
+      }),
+    );
+    assert.equal(embedMismatch.served_model, "wrong-embed-model");
+    assert.equal(embedMismatch.model_mismatch, true);
+    assert.ok(Array.isArray(embedMismatch.warnings) && embedMismatch.warnings.some((w) => /wrong-embed-model|mismatch/i.test(w)));
+
+    // v1.3.0: Truncation (normal + reasoning-token exhaustion) & include_reasoning (default false vs true)
+    mockLocal.setBehavior({
+      overrideOnce: (_req, res, body) => {
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            id: "local-trunc-normal",
+            model: body.model,
+            choices: [{ index: 0, finish_reason: "length", message: { role: "assistant", content: "Partial ans" } }],
+            usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 },
+          }),
+        );
+      },
+    });
+    const localTruncNormal = parseToolJson(
+      await localClient.callTool("cohere_chat", {
+        provider: "local",
+        model: "command-r7b",
+        prompt: "Cut me off",
+        max_tokens: 20,
+      }),
+    );
+    assert.equal(localTruncNormal.truncated, true);
+    assert.ok(Array.isArray(localTruncNormal.warnings) && localTruncNormal.warnings.some((w) => /truncat|max_tokens/i.test(w)));
+
+    // Reasoning-token exhaustion with include_reasoning default (false)
+    mockLocal.setBehavior({
+      overrideOnce: (_req, res, body) => {
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            id: "local-trunc-reason-1",
+            model: body.model,
+            choices: [
+              {
+                index: 0,
+                finish_reason: "length",
+                message: {
+                  role: "assistant",
+                  content: "",
+                  reasoning_content: "Thinking deeply about the prompt...",
+                },
+              },
+            ],
+            usage: {
+              prompt_tokens: 15,
+              completion_tokens: 96,
+              total_tokens: 111,
+              completion_tokens_details: { reasoning_tokens: 96 },
+            },
+          }),
+        );
+      },
+    });
+    const reasonHidden = parseToolJson(
+      await localClient.callTool("cohere_chat", {
+        provider: "local",
+        model: "command-r7b",
+        prompt: "Think too long",
+        max_tokens: 96,
+      }),
+    );
+    assert.equal(reasonHidden.truncated, true);
+    assert.equal(reasonHidden.text, "");
+    assert.equal(reasonHidden.reasoning, undefined, "reasoning must be omitted when include_reasoning defaults to false");
+    assert.ok(
+      Array.isArray(reasonHidden.warnings) &&
+        reasonHidden.warnings.some((w) => /reasoning/i.test(w) && /512|1024/.test(w)),
+      "Must warn about reasoning-token exhaustion and suggest 512 or 1024",
+    );
+
+    // Reasoning-token exhaustion with include_reasoning: true (using message.reasoning field)
+    mockLocal.setBehavior({
+      overrideOnce: (_req, res, body) => {
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            id: "local-trunc-reason-2",
+            model: body.model,
+            choices: [
+              {
+                index: 0,
+                finish_reason: "length",
+                message: {
+                  role: "assistant",
+                  content: "",
+                  reasoning: "Step 1: analyze...",
+                },
+              },
+            ],
+            usage: { prompt_tokens: 15, completion_tokens: 96, total_tokens: 111 },
+          }),
+        );
+      },
+    });
+    const reasonShown = parseToolJson(
+      await localClient.callTool("cohere_chat", {
+        provider: "local",
+        model: "command-r7b",
+        prompt: "Think too long again",
+        max_tokens: 96,
+        include_reasoning: true,
+      }),
+    );
+    assert.equal(reasonShown.truncated, true);
+    assert.equal(reasonShown.reasoning, "Step 1: analyze...");
+    assert.ok(Array.isArray(reasonShown.warnings) && reasonShown.warnings.some((w) => /reasoning/i.test(w)));
 
     const localRerank = parseToolJson(
       await localClient.callTool("cohere_rerank", {
@@ -1125,9 +1564,11 @@ async function run() {
     const fbStatus = parseToolJson(await fbClient.callTool("cohere_backends_status", { timeout_ms: 800 }));
     assert.equal(fbStatus.probes[mockFallback.url].reachable, true);
     assert.match(fbStatus.probes[mockFallback.url].endpoint, /\/api\/tags$/);
+    assert.equal(fbStatus.probes[mockFallback.url].model_details["aya-expanse:8b"].size_bytes, 5100000000);
     assert.equal(fbStatus.probes[mockInfinityModels.url].reachable, true);
     assert.match(fbStatus.probes[mockInfinityModels.url].endpoint, /\/models$/);
     assert.deepEqual(fbStatus.probes[mockInfinityModels.url].models, ["BAAI/bge-reranker-v2-m3"]);
+    assert.ok(fbStatus.probes[mockInfinityModels.url].model_details && typeof fbStatus.probes[mockInfinityModels.url].model_details === "object");
 
     const infEmbed = parseToolJson(
       await fbClient.callTool("cohere_embed", {
@@ -1137,6 +1578,8 @@ async function run() {
       }),
     );
     assert.equal(infEmbed.api_calls, 1);
+    assert.equal(infEmbed.cloud_api_calls, 0);
+    assert.equal(infEmbed.local_api_calls, 1);
     assert.ok(mockFallback.requests.some((r) => r.url === "/embeddings"));
     assert.equal(fbClient.getStderr(), "");
     await fbClient.close();
@@ -1182,6 +1625,9 @@ async function run() {
     );
     assert.equal(locIdx.embedded, true);
     assert.equal(locIdx.embed_provider, "local");
+    assert.ok(locIdx.api_calls > 0);
+    assert.equal(locIdx.cloud_api_calls, 0);
+    assert.equal(locIdx.local_api_calls, locIdx.api_calls);
     // Re-index with embed: false must preserve embedded: true
     const keepEmb = parseToolJson(
       await autoClient.callTool("cohere_corpus_index", {
@@ -1205,7 +1651,12 @@ async function run() {
     );
     assert.equal(splitSearch.embed_provider, "local");
     assert.equal(splitSearch.rerank_provider, "cohere");
+    assert.equal(splitSearch.cloud_api_calls, 1);
+    assert.ok(splitSearch.local_api_calls >= 1);
+    assert.equal(splitSearch.api_calls, splitSearch.cloud_api_calls + splitSearch.local_api_calls);
     assert.equal(splitSearch.budget.total_calls, 1);
+    assert.ok(splitSearch.budget.last_call_at, "cloud rerank must set last_call_at");
+    assert.ok(splitSearch.budget.last_local_call_at, "local embed must set last_local_call_at");
     assert.equal(autoClient.getStderr(), "");
     await autoClient.close();
 
@@ -1235,7 +1686,7 @@ async function run() {
     assert.equal(noKeyErr.isError, true);
     await noKeyClient.close();
 
-    console.log("ALL v1.2.2 HARDENED SMOKE TESTS PASSED");
+    console.log("ALL v1.3.0 HARDENED SMOKE TESTS PASSED");
     console.log(
       JSON.stringify(
         {

@@ -1,6 +1,6 @@
 {
   "name": "@titanhold/cohere-tools",
-  "version": "1.2.2",
+  "version": "1.3.0",
   "private": true,
   "description": "Zero-dependency Cohere v2 and local OpenAI/rerank stdio MCP server and Antigravity plugin with local BM25 corpus indexing, SHA-256 embedding cache, and monthly trial call guards.",
   "type": "module",

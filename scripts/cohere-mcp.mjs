@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import readline from "node:readline";
 
 const SERVER_NAME = "cohere-tools";
-const SERVER_VERSION = "1.2.2";
+const SERVER_VERSION = "1.3.0";
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 const DEFAULT_API_BASE = "https://api.cohere.com";
@@ -491,6 +491,7 @@ function getMonthBucket(ledger, monthKey) {
       local_calls: { total: 0, rerank: 0, embed: 0, chat: 0 },
       cache_hits: 0,
       last_call_at: null,
+      last_local_call_at: null,
     };
   }
   const bucket = ledger[monthKey];
@@ -509,6 +510,12 @@ function getMonthBucket(ledger, monthKey) {
   bucket.local_calls.embed = Number(bucket.local_calls.embed || 0);
   bucket.local_calls.chat = Number(bucket.local_calls.chat || 0);
   bucket.cache_hits = Number(bucket.cache_hits || 0);
+  if (!Object.prototype.hasOwnProperty.call(bucket, "last_call_at")) {
+    bucket.last_call_at = null;
+  }
+  if (!Object.prototype.hasOwnProperty.call(bucket, "last_local_call_at")) {
+    bucket.last_local_call_at = null;
+  }
   return bucket;
 }
 
@@ -586,6 +593,7 @@ function recordUsage({ endpoint = null, apiCalls = 0, cacheHits = 0, provider = 
         if (endpoint && Object.prototype.hasOwnProperty.call(bucket.local_calls, endpoint)) {
           bucket.local_calls[endpoint] += apiCalls;
         }
+        bucket.last_local_call_at = new Date().toISOString();
       } else {
         bucket.total_calls += apiCalls;
         if (endpoint && Object.prototype.hasOwnProperty.call(bucket.endpoints, endpoint)) {
@@ -642,7 +650,8 @@ function buildBudgetSummary(ledger = loadLedger()) {
     endpoints: { ...bucket.endpoints },
     local_calls: { ...bucket.local_calls },
     cache_hits: bucket.cache_hits,
-    last_call_at: bucket.last_call_at,
+    last_call_at: bucket.last_call_at ?? null,
+    last_local_call_at: bucket.last_local_call_at ?? null,
   };
 }
 
@@ -822,6 +831,100 @@ async function localRerankPost({ model, query, documents, topN }) {
   return { data: resp.data, budget };
 }
 
+function modelBasename(value) {
+  const parts = String(value || "").trim().split(/[/\\]/);
+  return parts[parts.length - 1] || "";
+}
+
+function modelsMatch(requested, served) {
+  if (!requested || !served) {
+    return true;
+  }
+  const req = String(requested).trim().toLowerCase();
+  const srv = String(served).trim().toLowerCase();
+  if (req === srv) {
+    return true;
+  }
+  const reqBase = modelBasename(req);
+  const srvBase = modelBasename(srv);
+  return Boolean(reqBase && srvBase && reqBase === srvBase);
+}
+
+function escapeXmlAttr(value) {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractLocalCitations(text, documents) {
+  if (typeof text !== "string" || !text || !Array.isArray(documents) || documents.length === 0) {
+    return [];
+  }
+  const validIds = [];
+  const seenIds = new Set();
+  for (let i = 0; i < documents.length; i += 1) {
+    const id = String(documents[i]?.id || `doc-${i}`);
+    if (id && !seenIds.has(id)) {
+      seenIds.add(id);
+      validIds.push(id);
+    }
+  }
+  if (validIds.length === 0) {
+    return [];
+  }
+  validIds.sort((a, b) => b.length - a.length);
+
+  const urlSpans = [];
+  const urlRe = /[a-z][a-z0-9+.-]*:\/\/[^\s<>"]+/gi;
+  for (const m of text.matchAll(urlRe)) {
+    urlSpans.push([m.index, m.index + m[0].length]);
+  }
+  const inUrlSpan = (start, end) => urlSpans.some(([uStart, uEnd]) => start < uEnd && end > uStart);
+
+  const mdLinkSpans = [];
+  const mdLinkRe = /\[[^\]\n]+\]\([^\s)\n]+\)/g;
+  for (const m of text.matchAll(mdLinkRe)) {
+    mdLinkSpans.push([m.index, m.index + m[0].length]);
+  }
+  const inMdLinkSpan = (start, end) => mdLinkSpans.some(([mStart, mEnd]) => start < mEnd && end > mStart);
+
+  const idAlt = validIds.map(escapeRegExp).join("|");
+  const citeRe = new RegExp(`\\[(?:[Ii][Dd]:\\s*)?(${idAlt})\\]|\\((?:[Ii][Dd]:\\s*)?(${idAlt})\\)`, "g");
+  const citations = [];
+  const seenKeys = new Set();
+  for (const m of text.matchAll(citeRe)) {
+    const matched = m[0];
+    const id = m[1] !== undefined ? m[1] : m[2];
+    const start = m.index;
+    const end = start + matched.length;
+    if (inUrlSpan(start, end) || inMdLinkSpan(start, end)) {
+      continue;
+    }
+    if (matched.startsWith("[") && text[end] === "(") {
+      continue;
+    }
+    const key = `${start}:${end}:${id}`;
+    if (seenKeys.has(key)) {
+      continue;
+    }
+    seenKeys.add(key);
+    citations.push({
+      start,
+      end,
+      text: matched,
+      sources: [{ type: "document", id }],
+    });
+  }
+  citations.sort((a, b) => a.start - b.start || a.end - b.end);
+  return citations;
+}
+
 async function localEmbedPost({ model, texts }) {
   const base = ensureLocalBaseOrThrow("embed");
   const body = { model, input: texts };
@@ -851,8 +954,9 @@ async function localEmbedPost({ model, texts }) {
       throw new Error(`Invalid local embedding vector at index ${i}: expected a non-empty array of finite numbers.`);
     }
   }
+  const servedModel = typeof resp.data.model === "string" && resp.data.model.trim() ? resp.data.model.trim() : null;
   const budget = await ledgerMutex(() => safeRecordUsage({ endpoint: "embed", apiCalls: 1, provider: "local" }));
-  return { vectors, budget };
+  return { vectors, served_model: servedModel, budget };
 }
 
 function formatGroundingDocText(doc) {
@@ -866,10 +970,21 @@ function formatGroundingDocText(doc) {
   ) {
     return doc.data.text;
   }
-  return JSON.stringify(doc.data);
+  return Object.entries(doc.data)
+    .map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`)
+    .join("\n");
 }
 
-async function localChatPost({ model, prompt, system, documents, temperature, maxTokens }) {
+async function localChatPost({
+  model,
+  prompt,
+  system,
+  documents,
+  temperature,
+  maxTokens,
+  strictGrounding = true,
+  includeReasoning = false,
+}) {
   const base = ensureLocalBaseOrThrow("chat");
   const url = buildLocalUrl(base, "/v1/chat/completions");
   const messages = [];
@@ -877,16 +992,18 @@ async function localChatPost({ model, prompt, system, documents, temperature, ma
   if (typeof system === "string" && system.trim()) {
     systemParts.push(system.trim());
   }
-  if (documents && documents.length > 0) {
+  const hasDocs = Array.isArray(documents) && documents.length > 0;
+  if (hasDocs) {
     const formattedDocs = documents
       .map((doc, idx) => {
         const id = doc.id || `doc-${idx}`;
-        return `[${id}] ${formatGroundingDocText(doc)}`;
+        return `<document id="${escapeXmlAttr(id)}">\n${formatGroundingDocText(doc)}\n</document>`;
       })
       .join("\n\n");
-    systemParts.push(
-      `Use the following reference documents to ground your response and cite their IDs when relevant:\n\n${formattedDocs}`,
-    );
+    const groundingInstruction = strictGrounding
+      ? "Answer ONLY using the reference documents below. If the documents do not contain the answer, state clearly that the provided documents do not contain that information rather than guessing. Cite supporting document IDs in plain square brackets like [id] only; never invent URLs or Markdown links."
+      : "Use the reference documents below to ground your response. Cite supporting document IDs in plain square brackets like [id] only; never invent URLs or Markdown links.";
+    systemParts.push(`${groundingInstruction}\n\n${formattedDocs}`);
   }
   if (systemParts.length > 0) {
     messages.push({ role: "system", content: systemParts.join("\n\n") });
@@ -920,14 +1037,48 @@ async function localChatPost({ model, prompt, system, documents, temperature, ma
       .map((part) => part.text)
       .join("");
   }
+  const finishReason = choice?.finish_reason || null;
+  const truncated = finishReason === "length" || finishReason === "MAX_TOKENS";
+  const rawReasoningCandidate = choice?.message?.reasoning_content ?? choice?.message?.reasoning ?? null;
+  const rawReasoning =
+    typeof rawReasoningCandidate === "string" && rawReasoningCandidate.trim().length > 0 ? rawReasoningCandidate : null;
+  const reasoningTokensRaw = resp.data.usage?.completion_tokens_details?.reasoning_tokens;
+  const reasoningTokens = Number.isFinite(reasoningTokensRaw) ? reasoningTokensRaw : null;
+  const servedModel = typeof resp.data.model === "string" && resp.data.model.trim() ? resp.data.model.trim() : null;
+  const modelMismatch = Boolean(servedModel && !modelsMatch(model, servedModel));
+
+  const warnings = [];
+  if (truncated && !text.trim() && (reasoningTokens > 0 || rawReasoning)) {
+    warnings.push(
+      `Output truncated at max_tokens=${maxTokens}: token budget was exhausted inside reasoning tokens before a final answer was produced. Retry with max_tokens: 512 or 1024.`,
+    );
+  } else if (truncated) {
+    warnings.push(`Output was truncated at max_tokens=${maxTokens}. Increase max_tokens to receive the full response.`);
+  }
+  if (modelMismatch) {
+    warnings.push(`Requested local chat model '${model}', but backend served '${servedModel}'.`);
+  }
+
+  const citations = hasDocs ? extractLocalCitations(text, documents) : [];
   const budget = await ledgerMutex(() => safeRecordUsage({ endpoint: "chat", apiCalls: 1, provider: "local" }));
-  return {
+  const result = {
     text,
-    citations: [],
-    finish_reason: choice?.finish_reason || null,
+    citations,
+    citations_mode: hasDocs ? "extracted_inline" : "none",
+    served_model: servedModel,
+    model_mismatch: modelMismatch,
+    finish_reason: finishReason,
+    truncated,
     usage: resp.data.usage || null,
     budget,
   };
+  if (includeReasoning && rawReasoning) {
+    result.reasoning = rawReasoning;
+  }
+  if (warnings.length > 0) {
+    result.warnings = warnings;
+  }
+  return result;
 }
 
 function normalizeDocuments(documents) {
@@ -1390,6 +1541,11 @@ async function embedWithCache({
       total: 0,
       cache_hits: 0,
       api_calls: 0,
+      cloud_api_calls: 0,
+      local_api_calls: 0,
+      served_model: null,
+      model_mismatch: false,
+      warnings: [],
       vectors: [],
       budget: buildBudgetSummary(),
     };
@@ -1419,6 +1575,11 @@ async function embedWithCache({
   const missingEntries = Array.from(missingByKey.entries());
   const batchesNeeded = Math.ceil(missingEntries.length / MAX_EMBED_BATCH_SIZE);
   let apiCalls = 0;
+  let cloudApiCalls = 0;
+  let localApiCalls = 0;
+  let servedModel = null;
+  let modelMismatch = false;
+  const warnings = [];
   let budget = buildBudgetSummary();
 
   try {
@@ -1438,8 +1599,19 @@ async function embedWithCache({
         if (provider === "local") {
           const resp = await localEmbedPost({ model, texts: batchTexts });
           apiCalls += 1;
+          localApiCalls += 1;
           budget = resp.budget;
           floatVectors = resp.vectors;
+          if (resp.served_model) {
+            servedModel = resp.served_model;
+            if (!modelsMatch(model, resp.served_model)) {
+              modelMismatch = true;
+              const warning = `Requested local embed model '${model}', but backend served '${resp.served_model}'.`;
+              if (!warnings.includes(warning)) {
+                warnings.push(warning);
+              }
+            }
+          }
         } else {
           const body = {
             model,
@@ -1452,6 +1624,7 @@ async function embedWithCache({
           }
           const resp = await coherePost("/v2/embed", "embed", body, { overrideCap });
           apiCalls += 1;
+          cloudApiCalls += 1;
           budget = resp.budget;
           floatVectors = resp.data?.embeddings?.float;
           if (!Array.isArray(floatVectors) || floatVectors.length !== batch.length) {
@@ -1491,6 +1664,11 @@ async function embedWithCache({
     total: texts.length,
     cache_hits: cacheHits,
     api_calls: apiCalls,
+    cloud_api_calls: cloudApiCalls,
+    local_api_calls: localApiCalls,
+    served_model: servedModel,
+    model_mismatch: modelMismatch,
+    warnings,
     vectors,
     budget,
   };
@@ -1621,9 +1799,18 @@ async function handleEmbed(args) {
     total: result.total,
     cache_hits: result.cache_hits,
     api_calls: result.api_calls,
+    cloud_api_calls: result.cloud_api_calls,
+    local_api_calls: result.local_api_calls,
     dimension: result.vectors[0]?.length ?? 0,
     budget: result.budget,
   };
+  if (result.provider === "local") {
+    payload.served_model = result.served_model;
+    payload.model_mismatch = result.model_mismatch;
+  }
+  if (result.warnings.length > 0) {
+    payload.warnings = result.warnings;
+  }
   if (includeVectors) {
     payload.vectors = result.vectors;
   }
@@ -1658,6 +1845,8 @@ async function handleEmbedSearch(args) {
       reranked: false,
       cache_hits: 0,
       api_calls: 0,
+      cloud_api_calls: 0,
+      local_api_calls: 0,
       results: [],
       budget: buildBudgetSummary(),
     };
@@ -1714,6 +1903,8 @@ async function handleEmbedSearch(args) {
     .slice(0, topK);
 
   let totalApiCalls = docEmbed.api_calls + queryEmbed.api_calls;
+  let cloudApiCalls = docEmbed.cloud_api_calls + queryEmbed.cloud_api_calls;
+  let localApiCalls = docEmbed.local_api_calls + queryEmbed.local_api_calls;
   const totalCacheHits = docEmbed.cache_hits + queryEmbed.cache_hits;
   let budget = queryEmbed.budget;
   let finalResults = scored;
@@ -1737,6 +1928,11 @@ async function handleEmbedSearch(args) {
       override_cap: overrideCap,
     });
     totalApiCalls += 1;
+    if (rerankProvider === "local") {
+      localApiCalls += 1;
+    } else {
+      cloudApiCalls += 1;
+    }
     budget = rr.budget;
     reranked = true;
     finalResults = rr.results.map((item) => {
@@ -1761,6 +1957,8 @@ async function handleEmbedSearch(args) {
     reranked,
     cache_hits: totalCacheHits,
     api_calls: totalApiCalls,
+    cloud_api_calls: cloudApiCalls,
+    local_api_calls: localApiCalls,
     results: finalResults,
     budget,
   };
@@ -1784,6 +1982,14 @@ async function handleChat(args) {
     throw new Error(`Invalid 'max_tokens': ${args.max_tokens}. Expected a positive integer.`);
   }
   const maxTokens = args.max_tokens !== undefined ? args.max_tokens : 1024;
+  if (args.strict_grounding !== undefined && typeof args.strict_grounding !== "boolean") {
+    throw new Error(`Invalid 'strict_grounding': ${args.strict_grounding}. Expected a boolean.`);
+  }
+  const strictGrounding = args.strict_grounding !== undefined ? args.strict_grounding : true;
+  if (args.include_reasoning !== undefined && typeof args.include_reasoning !== "boolean") {
+    throw new Error(`Invalid 'include_reasoning': ${args.include_reasoning}. Expected a boolean.`);
+  }
+  const includeReasoning = args.include_reasoning === true;
   const overrideCap = Boolean(args.override_cap);
   const chatDocs = normalizeChatDocuments(args.documents);
 
@@ -1795,6 +2001,8 @@ async function handleChat(args) {
       documents: chatDocs,
       temperature,
       maxTokens,
+      strictGrounding,
+      includeReasoning,
     });
     return {
       provider,
@@ -1815,7 +2023,8 @@ async function handleChat(args) {
     temperature,
     max_tokens: maxTokens,
   };
-  if (chatDocs && chatDocs.length > 0) {
+  const hasDocs = Boolean(chatDocs && chatDocs.length > 0);
+  if (hasDocs) {
     body.documents = chatDocs;
   }
 
@@ -1825,16 +2034,28 @@ async function handleChat(args) {
     .filter((block) => block && block.type === "text" && typeof block.text === "string")
     .map((block) => block.text)
     .join("");
+  const finishReason = data.finish_reason || null;
+  const truncated = finishReason === "length" || finishReason === "MAX_TOKENS";
+  const warnings = [];
+  if (truncated) {
+    warnings.push(`Output was truncated at max_tokens=${maxTokens}. Increase max_tokens to receive the full response.`);
+  }
 
-  return {
+  const result = {
     provider,
     model,
     text,
     citations: Array.isArray(data.message?.citations) ? data.message.citations : [],
-    finish_reason: data.finish_reason || null,
+    citations_mode: hasDocs ? "native" : "none",
+    finish_reason: finishReason,
+    truncated,
     usage: data.usage || null,
     budget,
   };
+  if (warnings.length > 0) {
+    result.warnings = warnings;
+  }
+  return result;
 }
 
 async function handleCorpusIndex(args) {
@@ -1991,6 +2212,8 @@ async function handleCorpusIndex(args) {
 
   let cacheHits = 0;
   let apiCalls = 0;
+  let cloudApiCalls = 0;
+  let localApiCalls = 0;
   let budget = buildBudgetSummary();
 
   if (shouldEmbed && allChunks.length > 0) {
@@ -2004,6 +2227,8 @@ async function handleCorpusIndex(args) {
     });
     cacheHits = embedResult.cache_hits;
     apiCalls = embedResult.api_calls;
+    cloudApiCalls = embedResult.cloud_api_calls;
+    localApiCalls = embedResult.local_api_calls;
     budget = embedResult.budget;
     corpusRecord.embedded = true;
     corpusRecord.embed_provider = embedProvider;
@@ -2029,6 +2254,8 @@ async function handleCorpusIndex(args) {
     embed_model: corpusRecord.embed_model,
     cache_hits: cacheHits,
     api_calls: apiCalls,
+    cloud_api_calls: cloudApiCalls,
+    local_api_calls: localApiCalls,
     budget,
   };
 }
@@ -2068,6 +2295,8 @@ async function handleCorpusSearch(args) {
       total_chunks_searched: 0,
       cache_hits: 0,
       api_calls: 0,
+      cloud_api_calls: 0,
+      local_api_calls: 0,
       results: [],
       budget: buildBudgetSummary(),
       note: "No chunks matched the corpus/path_prefix filter.",
@@ -2076,6 +2305,8 @@ async function handleCorpusSearch(args) {
 
   let totalCacheHits = 0;
   let totalApiCalls = 0;
+  let cloudApiCalls = 0;
+  let localApiCalls = 0;
   let budget = buildBudgetSummary();
 
   if (mode === "bm25" || mode === "bm25_rerank") {
@@ -2093,6 +2324,8 @@ async function handleCorpusSearch(args) {
         total_chunks_searched: chunks.length,
         cache_hits: 0,
         api_calls: 0,
+        cloud_api_calls: 0,
+        local_api_calls: 0,
         results: [],
         budget,
         note: "No lexical BM25 matches found; try mode: 'hybrid' or 'semantic' (or broaden the query) without spending a rerank call.",
@@ -2116,6 +2349,8 @@ async function handleCorpusSearch(args) {
         candidates_considered: ranked.length,
         cache_hits: 0,
         api_calls: 0,
+        cloud_api_calls: 0,
+        local_api_calls: 0,
         results: top,
         budget,
       };
@@ -2137,6 +2372,11 @@ async function handleCorpusSearch(args) {
       override_cap: overrideCap,
     });
     totalApiCalls += 1;
+    if (rerankProvider === "local") {
+      localApiCalls += 1;
+    } else {
+      cloudApiCalls += 1;
+    }
     budget = rr.budget;
 
     const results = rr.results.map((item, i) => {
@@ -2165,6 +2405,8 @@ async function handleCorpusSearch(args) {
       candidates_considered: candidates.length,
       cache_hits: 0,
       api_calls: totalApiCalls,
+      cloud_api_calls: cloudApiCalls,
+      local_api_calls: localApiCalls,
       results,
       budget,
     };
@@ -2220,6 +2462,8 @@ async function handleCorpusSearch(args) {
 
   totalCacheHits = docEmbed.cache_hits + queryEmbed.cache_hits;
   totalApiCalls = docEmbed.api_calls + queryEmbed.api_calls;
+  cloudApiCalls = docEmbed.cloud_api_calls + queryEmbed.cloud_api_calls;
+  localApiCalls = docEmbed.local_api_calls + queryEmbed.local_api_calls;
   budget = queryEmbed.budget;
 
   const queryVec = queryEmbed.vectors[0];
@@ -2266,6 +2510,11 @@ async function handleCorpusSearch(args) {
       override_cap: overrideCap,
     });
     totalApiCalls += 1;
+    if (rerankProvider === "local") {
+      localApiCalls += 1;
+    } else {
+      cloudApiCalls += 1;
+    }
     budget = rr.budget;
 
     const results = rr.results.map((item, i) => {
@@ -2299,6 +2548,8 @@ async function handleCorpusSearch(args) {
       candidates_considered: rerankPool.length,
       cache_hits: totalCacheHits,
       api_calls: totalApiCalls,
+      cloud_api_calls: cloudApiCalls,
+      local_api_calls: localApiCalls,
       results,
       budget,
     };
@@ -2328,6 +2579,8 @@ async function handleCorpusSearch(args) {
     candidates_considered: pool.length,
     cache_hits: totalCacheHits,
     api_calls: totalApiCalls,
+    cloud_api_calls: cloudApiCalls,
+    local_api_calls: localApiCalls,
     results,
     budget,
   };
@@ -2447,6 +2700,46 @@ function summarizeLocalBackends() {
   };
 }
 
+function extractModelDetail(m, isOllama = false) {
+  const detail = {};
+  if (isOllama) {
+    if (typeof m.size === "number" && Number.isFinite(m.size)) {
+      detail.size_bytes = m.size;
+    }
+    if (isPlainObject(m.details)) {
+      if (typeof m.details.quantization_level === "string" && m.details.quantization_level) {
+        detail.quant = m.details.quantization_level;
+      }
+      if (typeof m.details.family === "string" && m.details.family) {
+        detail.owned_by = m.details.family;
+      }
+      detail.details = m.details;
+    }
+    return detail;
+  }
+  if (m.loaded !== undefined && m.loaded !== null) detail.loaded = m.loaded;
+  if (m.quant !== undefined && m.quant !== null) {
+    detail.quant = m.quant;
+  } else if (m.quantization !== undefined && m.quantization !== null) {
+    detail.quant = m.quantization;
+  }
+  if (m.owned_by !== undefined && m.owned_by !== null) detail.owned_by = m.owned_by;
+  if (m.native_context_length !== undefined && m.native_context_length !== null) {
+    detail.native_context_length = m.native_context_length;
+  }
+  if (m.max_context_length !== undefined && m.max_context_length !== null) {
+    detail.max_context_length = m.max_context_length;
+  }
+  if (m.capabilities !== undefined && m.capabilities !== null) detail.capabilities = m.capabilities;
+  if (m.status !== undefined && m.status !== null) detail.status = m.status;
+  if (m.size_bytes !== undefined && m.size_bytes !== null) {
+    detail.size_bytes = m.size_bytes;
+  } else if (typeof m.size === "number" && Number.isFinite(m.size)) {
+    detail.size_bytes = m.size;
+  }
+  return detail;
+}
+
 async function probeLocalEndpoint(baseUrl, timeoutMs) {
   const modelsUrl = buildLocalUrl(baseUrl, "/v1/models");
   let usedEndpoint = modelsUrl;
@@ -2468,25 +2761,39 @@ async function probeLocalEndpoint(baseUrl, timeoutMs) {
         status: resp.status,
         endpoint: redactUrl(usedEndpoint),
         models: [],
+        model_details: {},
         truncated_count: 0,
         error: resp.data?.error?.message || resp.data?.message || resp.statusText,
       };
     }
-    let rawModels = [];
-    if (Array.isArray(resp.data?.data)) {
-      rawModels = resp.data.data.map((m) => m?.id).filter((id) => typeof id === "string");
-    } else if (Array.isArray(resp.data?.models)) {
-      rawModels = resp.data.models
-        .map((m) => (typeof m?.name === "string" ? m.name : typeof m?.model === "string" ? m.model : null))
-        .filter(Boolean);
-    }
     const maxListed = 50;
+    const rawEntries = [];
+    if (Array.isArray(resp.data?.data)) {
+      for (const m of resp.data.data) {
+        if (typeof m?.id === "string") {
+          rawEntries.push({ id: m.id, detail: extractModelDetail(m, false) });
+        }
+      }
+    } else if (Array.isArray(resp.data?.models)) {
+      for (const m of resp.data.models) {
+        const id = typeof m?.name === "string" ? m.name : typeof m?.model === "string" ? m.model : null;
+        if (id) {
+          rawEntries.push({ id, detail: extractModelDetail(m, true) });
+        }
+      }
+    }
+    const listed = rawEntries.slice(0, maxListed);
+    const modelDetails = {};
+    for (const entry of listed) {
+      modelDetails[entry.id] = entry.detail;
+    }
     return {
       reachable: true,
       status: resp.status,
       endpoint: redactUrl(usedEndpoint),
-      models: rawModels.slice(0, maxListed),
-      truncated_count: Math.max(0, rawModels.length - maxListed),
+      models: listed.map((entry) => entry.id),
+      model_details: modelDetails,
+      truncated_count: Math.max(0, rawEntries.length - maxListed),
     };
   } catch (err) {
     return {
@@ -2494,6 +2801,7 @@ async function probeLocalEndpoint(baseUrl, timeoutMs) {
       status: null,
       endpoint: redactUrl(usedEndpoint),
       models: [],
+      model_details: {},
       truncated_count: 0,
       error: err.message || String(err),
     };
@@ -2739,6 +3047,16 @@ const TOOL_DEFINITIONS = [
         model: { type: "string", description: "Model ID (default 'command-a-03-2025' cloud or COHERE_LOCAL_CHAT_MODEL local)." },
         temperature: { type: "number", description: "Sampling temperature (default 0.2, must be >= 0)." },
         max_tokens: { type: "integer", description: "Maximum output tokens (default 1024, must be >= 1)." },
+        strict_grounding: {
+          type: "boolean",
+          description:
+            "Strict grounding mode for local chat with documents (default true). Instructs the model to answer only from supplied documents and cite plain [id] tags only.",
+        },
+        include_reasoning: {
+          type: "boolean",
+          description:
+            "Include raw reasoning text (reasoning_content/reasoning) from local reasoning models when available (default false).",
+        },
         override_cap: { type: "boolean", description: "Bypass the cloud monthly call cap guard if true (default false)." },
       },
       required: ["prompt"],
