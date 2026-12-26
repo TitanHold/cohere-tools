@@ -31,7 +31,21 @@ jobs:
           node-version: ${{ matrix.node-version }}
 
       - name: Verify manifest JSON and version parity
-        run: node -e "const fs=require('fs');const pkg=JSON.parse(fs.readFileSync('package.json','utf8'));const plg=JSON.parse(fs.readFileSync('plugin.json','utf8'));JSON.parse(fs.readFileSync('mcp_config.json','utf8'));const src=fs.readFileSync('scripts/cohere-mcp.mjs','utf8');const m=src.match(/SERVER_VERSION = \"([^\"]+)\"/);if(!m)throw new Error('Missing SERVER_VERSION');if(pkg.version!==plg.version||pkg.version!==m[1])throw new Error('Version mismatch: '+pkg.version+'/'+plg.version+'/'+m[1]);console.log('Manifest & version parity OK:',pkg.version);"
+        shell: bash
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const plg = JSON.parse(fs.readFileSync("plugin.json", "utf8"));
+            JSON.parse(fs.readFileSync("mcp_config.json", "utf8"));
+            const src = fs.readFileSync("scripts/cohere-mcp.mjs", "utf8");
+            const match = src.match(/SERVER_VERSION = "([^"]+)"/);
+            if (!match) throw new Error("Missing SERVER_VERSION");
+            if (pkg.version !== plg.version || pkg.version !== match[1]) {
+              throw new Error(`Version mismatch: ${pkg.version} / ${plg.version} / ${match[1]}`);
+            }
+            console.log("Manifest and version parity OK:", pkg.version);
+          '
 
       - name: Run MCP smoke tests
         run: npm test
