@@ -1,54 +1,55 @@
 ---
 name: cohere-retrieval
 description: >-
-  Use Cohere trial-safe MCP tools (cohere_budget_status, cohere_corpus_index,
-  cohere_corpus_search, cohere_corpus_manage, cohere_rerank, cohere_embed,
-  cohere_embed_search, cohere_chat) to index local folders into BM25 corpora,
-  run hybrid/reranked search, or perform grounded citation checks, translation,
+  Use Cohere trial-safe MCP tools (cohere_budget_status, cohere_backends_status,
+  cohere_corpus_index, cohere_corpus_search, cohere_corpus_manage,
+  cohere_rerank, cohere_embed, cohere_embed_search, cohere_chat) to index local
+  folders into BM25 corpora, run hybrid/reranked search across Cohere Cloud or
+  local OpenAI/rerank backends, or perform grounded citation checks, translation,
   and concise second opinions without exhausting a Cohere Trial key's 1,000
   calls/month quota.
 ---
 
-# Cohere Retrieval & Trial Budget Discipline
+# Cohere Retrieval & Multi-Backend Budget Discipline
 
-The `cohere-tools_cohere` MCP server wraps Cohere v2 REST endpoints (`rerank`, `embed`, `chat`) with a persistent monthly call ledger, a local SHA-256 embedding cache, and zero-dependency named local corpora. Follow these rules so a **1,000 calls/month** Trial key stays productive all month.
+The `cohere-tools_cohere` MCP server wraps Cohere v2 REST endpoints (`rerank`, `embed`, `chat`) **and** optional local OpenAI-compatible (`/v1/chat/completions`, `/v1/embeddings`) + rerank (`/v1/rerank` or `/rerank`) backends with a persistent monthly cloud ledger, separate `local_calls` tracking, provider-namespaced SHA-256 embedding caching, and named local BM25 corpora.
 
-## 1. Check Budget Before Batch Work
+## 1. Check Budget & Local Backends First
 
-Before running multi-call embedding or reranking batches, call `cohere_budget_status` (0 API calls).
-- Soft warning activates at **800 / 950** calls (or `80%` of `COHERE_MONTHLY_CALL_CAP`).
-- Do **not** set `override_cap: true` unless the user explicitly asks to bypass the guard.
+- Call `cohere_budget_status` (0 calls) before batch work. Cloud soft warning triggers at **800 / 950** calls (or `80%` of `COHERE_MONTHLY_CALL_CAP`).
+- Call `cohere_backends_status` (0 cloud calls) to probe configured local managers (`llama-swap` + `llama-server`, Ollama, GPUStack, LocalAI, LM Studio, Infinity, vLLM) and inspect live local model IDs.
+- Do **not** set `override_cap: true` unless the user explicitly asks to bypass the cloud cap guard.
 
-## 2. Prefer Local Corpus Indexing & BM25 + Rerank
+## 2. Route Sensitive or Bulk Work to Local Backends
 
-For recurring search over a repo or docs folder:
-1. Call `cohere_corpus_index` with `embed: false` (default = **0 API calls**) to build/incrementally update a named corpus with line-aware chunks and automatic exclusion of `.git`, `node_modules`, build dirs, and binary files.
-2. Start queries with:
-   - `cohere_corpus_search(mode: "bm25")` (**0 API calls**) for quick lexical discovery or verifying filters (`path_prefix`).
-   - `cohere_corpus_search(mode: "bm25_rerank")` (**1 API call**, default) to locally pick the top 40 BM25 chunks and rerank them to the top 5–10 exact snippets with `source:start_line-end_line`.
-   - `cohere_corpus_search(mode: "hybrid")` (BM25 + cached Embed v4 + RRF) only when lexical queries miss relevant synonyms/concepts. Set `max_embed_calls` conservatively; pre-embedding via `cohere_corpus_index(embed: true)` caches chunks once.
-3. Use `cohere_corpus_manage` (`list`, `info`, `delete`) to inspect cached chunk counts before deciding whether to embed a corpus (0 API calls).
+- Local calls (`provider: "local"`) never count against the monthly Cohere Trial cap and work without `COHERE_API_KEY`.
+- Recommended split when a local server is reachable:
+  - **Bulk embeddings & local open-weight chat (`command-r7b`, `aya-expanse`):** `provider: "local"` / `embed_provider: "local"` (0 cloud calls, fully private).
+  - **High-precision final rerank:** `rerank_provider: "cohere"` (1 cloud call) — or `rerank_provider: "local"` when keeping everything offline.
+- When `COHERE_DEFAULT_PROVIDER=auto`, omitting `provider` automatically prefers a configured local endpoint for that capability and falls back to Cohere Cloud otherwise.
 
-## 3. Pre-Filter Locally for Ad-Hoc Reranking
+## 3. Prefer Local Corpus Indexing & BM25 + Rerank
 
-- Never send an entire repo or doc folder to Cohere.
-- For one-off searches without a corpus, narrow candidates with local search (`rg`, file filtering) down to **30–100 short candidate snippets**.
-- Call `cohere_rerank` **once** with `{ text, id?, source? }` objects and `top_n: 5–10`.
+1. Call `cohere_corpus_index` with `embed: false` (default = **0 API calls**) to build or incrementally update a named corpus with line-aware chunks and automatic exclusion of `.git`, `node_modules`, build dirs, and binary files.
+2. Query with:
+   - `cohere_corpus_search(mode: "bm25")` (**0 calls**) for lexical discovery or testing `path_prefix`.
+   - `cohere_corpus_search(mode: "bm25_rerank")` (**1 call**, default) to pick the top 40 BM25 chunks locally and rerank them to the top 5–10 snippets with `source:start_line-end_line`.
+   - `cohere_corpus_search(mode: "hybrid")` (BM25 + cached embeddings + RRF) when lexical queries miss relevant concepts. Combine `embed_provider: "local"` with `rerank: true, rerank_provider: "cohere"` for strong recall at only 1 cloud call.
+3. Use `cohere_corpus_manage` (`list`, `info`, `delete`) to inspect cached chunk counts before embedding (0 calls).
 
-## 4. Batch & Cache Embeddings
+## 4. Pre-Filter, Batch & Cache
 
-- Prefer `cohere_embed` (`include_vectors: false` when only warming the cache) or `cohere_embed_search` over per-item loops.
-- Identical `(model, input_type, text)` entries hit `embed-cache.json` automatically (0 API calls).
-- Uncached texts are batched up to **96 texts per API call** automatically.
-- Respect `max_embed_calls` pre-checks; never silently bypass them on large uncached folders.
+- For ad-hoc reranking without a corpus, pre-filter locally (`rg`, file search) down to **30–100 short snippets**, then call `cohere_rerank` once.
+- Prefer `cohere_embed` (`include_vectors: false` to warm cache) or `cohere_embed_search` over per-item loops; uncached texts batch up to **96 per call**.
+- Respect `max_embed_calls` pre-checks on large uncached folders.
 
-## 5. Reserve `cohere_chat` for High-Value Single Calls
+## 5. Reserve Cloud `cohere_chat` for High-Value Single Calls
 
-- Use `cohere_chat` (`command-a-03-2025` default) sparingly for **grounded citation checks** (pass source snippets in `documents`), **multilingual translation**, or concise **second-opinion** reviews of short specs/diffs.
-- Never run `cohere_chat` inside iterative coding or agentic retry loops.
+- Use cloud `cohere_chat` (`command-a-03-2025` default) sparingly for grounded citation checks (pass `documents`), multilingual translation, or concise second opinions.
+- Never run cloud `cohere_chat` inside tight iterative agent loops; use `provider: "local"` (`command-r7b` / `aya-expanse`) for high-volume local chat.
 
 ## 6. Trial Terms & Privacy Guardrails
 
 - Cohere Trial keys are capped at **1,000 API calls/month** (`20 RPM` Command, `10 RPM` Rerank, `2,000 text inputs/min` Embed) and restricted to **non-commercial evaluation and prototyping**.
-- Never send secrets, credentials, or sensitive/regulated proprietary data through a free Trial key; verify Cohere's current trial data-usage terms first.
+- Never send secrets, credentials, or sensitive/regulated proprietary data to a free Trial key; use local backends instead.
 - On `HTTP 429`, stop retrying aggressively and inspect `cohere_budget_status` before continuing.

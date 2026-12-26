@@ -6,13 +6,24 @@ import crypto from "node:crypto";
 import readline from "node:readline";
 
 const SERVER_NAME = "cohere-tools";
-const SERVER_VERSION = "1.1.0";
+const SERVER_VERSION = "1.2.0";
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 const DEFAULT_API_BASE = "https://api.cohere.com";
 const DEFAULT_MONTHLY_CAP = 950;
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_EMBED_BATCH_SIZE = 96;
 const RRF_K = 60;
+const VALID_PROVIDERS = new Set(["cohere", "local", "auto"]);
+const DEFAULT_LOCAL_MODELS = {
+  chat: "command-r7b",
+  embed: "bge-m3",
+  rerank: "bge-reranker-v2-m3",
+};
+const DEFAULT_CLOUD_MODELS = {
+  chat: "command-a-03-2025",
+  embed: "embed-v4.0",
+  rerank: "rerank-v3.5",
+};
 const CORPUS_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const DEFAULT_INDEX_EXTENSIONS = [
   ".md",
@@ -96,6 +107,84 @@ function getApiKey() {
   return raw;
 }
 
+function getDefaultProvider() {
+  const raw = (process.env.COHERE_DEFAULT_PROVIDER || "cohere").trim().toLowerCase();
+  return VALID_PROVIDERS.has(raw) ? raw : "cohere";
+}
+
+function getLocalBase(capability) {
+  const shared = (process.env.COHERE_LOCAL_API_BASE || "").trim();
+  let specific = "";
+  if (capability === "chat") {
+    specific = (process.env.COHERE_LOCAL_CHAT_BASE || "").trim();
+  } else if (capability === "embed") {
+    specific = (process.env.COHERE_LOCAL_EMBED_BASE || "").trim();
+  } else if (capability === "rerank") {
+    specific = (process.env.COHERE_LOCAL_RERANK_BASE || "").trim();
+  }
+  return (specific || shared).replace(/\/+$/, "");
+}
+
+function getLocalApiKey() {
+  return (process.env.COHERE_LOCAL_API_KEY || "").trim();
+}
+
+function getLocalDefaultModel(capability) {
+  if (capability === "chat") {
+    return (process.env.COHERE_LOCAL_CHAT_MODEL || "").trim() || DEFAULT_LOCAL_MODELS.chat;
+  }
+  if (capability === "embed") {
+    return (process.env.COHERE_LOCAL_EMBED_MODEL || "").trim() || DEFAULT_LOCAL_MODELS.embed;
+  }
+  return (process.env.COHERE_LOCAL_RERANK_MODEL || "").trim() || DEFAULT_LOCAL_MODELS.rerank;
+}
+
+function getDefaultModel(capability, provider) {
+  return provider === "local" ? getLocalDefaultModel(capability) : DEFAULT_CLOUD_MODELS[capability];
+}
+
+function resolveProvider(requested, capability) {
+  let candidate;
+  if (requested !== undefined && requested !== null && String(requested).trim() !== "") {
+    candidate = String(requested).trim().toLowerCase();
+    if (!VALID_PROVIDERS.has(candidate)) {
+      throw new Error(`Invalid 'provider': ${requested}. Expected 'cohere', 'local', or 'auto'.`);
+    }
+  } else {
+    candidate = getDefaultProvider();
+  }
+  if (candidate === "auto") {
+    return getLocalBase(capability) ? "local" : "cohere";
+  }
+  return candidate;
+}
+
+function buildLocalUrl(base, endpointPath) {
+  const cleanBase = String(base || "").trim().replace(/\/+$/, "");
+  const cleanPath = endpointPath.startsWith("/") ? endpointPath : `/${endpointPath}`;
+  if (cleanBase.toLowerCase().endsWith("/v1") && cleanPath.toLowerCase().startsWith("/v1/")) {
+    return `${cleanBase}${cleanPath.slice(3)}`;
+  }
+  return `${cleanBase}${cleanPath}`;
+}
+
+function buildLocalRootUrl(base, endpointPath) {
+  const cleanBase = String(base || "").trim().replace(/\/+$/, "").replace(/\/v1$/i, "");
+  const cleanPath = endpointPath.startsWith("/") ? endpointPath : `/${endpointPath}`;
+  return `${cleanBase}${cleanPath}`;
+}
+
+function ensureLocalBaseOrThrow(capability) {
+  const base = getLocalBase(capability);
+  if (!base) {
+    const capEnv = `COHERE_LOCAL_${capability.toUpperCase()}_BASE`;
+    throw new Error(
+      `No local ${capability} backend configured. Set COHERE_LOCAL_API_BASE or ${capEnv} (see docs/local-backends.md for Ollama, llama-swap/llama-server, GPUStack, LocalAI, LM Studio, Infinity, or vLLM).`,
+    );
+  }
+  return base;
+}
+
 function getMonthlyCap() {
   const raw = Number.parseInt(process.env.COHERE_MONTHLY_CALL_CAP || "", 10);
   if (Number.isFinite(raw) && raw > 0) {
@@ -155,6 +244,12 @@ function getMonthBucket(ledger, monthKey) {
         embed: 0,
         chat: 0,
       },
+      local_calls: {
+        total: 0,
+        rerank: 0,
+        embed: 0,
+        chat: 0,
+      },
       cache_hits: 0,
       last_call_at: null,
     };
@@ -163,10 +258,17 @@ function getMonthBucket(ledger, monthKey) {
   if (!bucket.endpoints || typeof bucket.endpoints !== "object") {
     bucket.endpoints = { rerank: 0, embed: 0, chat: 0 };
   }
+  if (!bucket.local_calls || typeof bucket.local_calls !== "object") {
+    bucket.local_calls = { total: 0, rerank: 0, embed: 0, chat: 0 };
+  }
   bucket.total_calls = Number(bucket.total_calls || 0);
   bucket.endpoints.rerank = Number(bucket.endpoints.rerank || 0);
   bucket.endpoints.embed = Number(bucket.endpoints.embed || 0);
   bucket.endpoints.chat = Number(bucket.endpoints.chat || 0);
+  bucket.local_calls.total = Number(bucket.local_calls.total || 0);
+  bucket.local_calls.rerank = Number(bucket.local_calls.rerank || 0);
+  bucket.local_calls.embed = Number(bucket.local_calls.embed || 0);
+  bucket.local_calls.chat = Number(bucket.local_calls.chat || 0);
   bucket.cache_hits = Number(bucket.cache_hits || 0);
   return bucket;
 }
@@ -181,20 +283,28 @@ function loadEmbedCache() {
   return data && typeof data === "object" && !Array.isArray(data) ? data : {};
 }
 
-function cacheKey(model, inputType, text) {
-  return crypto.createHash("sha256").update(`${model}\0${inputType}\0${text}`, "utf8").digest("hex");
+function cacheKey(model, inputType, text, provider = "cohere") {
+  const raw = provider === "local" ? `local\0${model}\0${inputType}\0${text}` : `${model}\0${inputType}\0${text}`;
+  return crypto.createHash("sha256").update(raw, "utf8").digest("hex");
 }
 
-function recordUsage({ endpoint = null, apiCalls = 0, cacheHits = 0 }) {
+function recordUsage({ endpoint = null, apiCalls = 0, cacheHits = 0, provider = "cohere" }) {
   const ledger = loadLedger();
   const monthKey = currentMonthKey();
   const bucket = getMonthBucket(ledger, monthKey);
   if (apiCalls > 0) {
-    bucket.total_calls += apiCalls;
-    if (endpoint && Object.prototype.hasOwnProperty.call(bucket.endpoints, endpoint)) {
-      bucket.endpoints[endpoint] += apiCalls;
+    if (provider === "local") {
+      bucket.local_calls.total += apiCalls;
+      if (endpoint && Object.prototype.hasOwnProperty.call(bucket.local_calls, endpoint)) {
+        bucket.local_calls[endpoint] += apiCalls;
+      }
+    } else {
+      bucket.total_calls += apiCalls;
+      if (endpoint && Object.prototype.hasOwnProperty.call(bucket.endpoints, endpoint)) {
+        bucket.endpoints[endpoint] += apiCalls;
+      }
+      bucket.last_call_at = new Date().toISOString();
     }
-    bucket.last_call_at = new Date().toISOString();
   }
   if (cacheHits > 0) {
     bucket.cache_hits += cacheHits;
@@ -232,6 +342,7 @@ function buildBudgetSummary(ledger = loadLedger()) {
     warning_active: bucket.total_calls >= warningThreshold,
     cap_reached: bucket.total_calls >= cap,
     endpoints: { ...bucket.endpoints },
+    local_calls: { ...bucket.local_calls },
     cache_hits: bucket.cache_hits,
     last_call_at: bucket.last_call_at,
   };
@@ -306,8 +417,151 @@ async function coherePost(endpointPath, endpointTag, body, { overrideCap = false
     throw new Error(`Cohere API error (HTTP ${response.status}) on ${endpointPath}: ${apiMsg}`);
   }
 
-  const budget = recordUsage({ endpoint: endpointTag, apiCalls: 1 });
+  const budget = recordUsage({ endpoint: endpointTag, apiCalls: 1, provider: "cohere" });
   return { data: parsed || {}, budget };
+}
+
+function buildLocalHeaders() {
+  const headers = { "Content-Type": "application/json" };
+  const apiKey = getLocalApiKey();
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+  return headers;
+}
+
+async function localFetchJson(url, { method = "POST", body = undefined, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  let response;
+  try {
+    const opts = {
+      method,
+      headers: buildLocalHeaders(),
+      signal: AbortSignal.timeout(timeoutMs),
+    };
+    if (body !== undefined) {
+      opts.body = JSON.stringify(body);
+    }
+    response = await fetch(url, opts);
+  } catch (err) {
+    if (err?.name === "TimeoutError" || err?.name === "AbortError") {
+      throw new Error(`Local backend request to ${url} timed out after ${timeoutMs}ms.`);
+    }
+    throw new Error(`Network error calling local backend (${url}): ${err.message}`);
+  }
+
+  const rawText = await response.text();
+  let parsed = null;
+  if (rawText) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = null;
+    }
+  }
+  return {
+    ok: response.ok,
+    status: response.status,
+    statusText: response.statusText,
+    data: parsed,
+    rawText,
+  };
+}
+
+async function localRerankPost({ model, query, documents, topN }) {
+  const base = ensureLocalBaseOrThrow("rerank");
+  const body = { model, query, documents, top_n: topN };
+  let url = buildLocalUrl(base, "/v1/rerank");
+  let resp = await localFetchJson(url, { method: "POST", body });
+  if (resp.status === 404) {
+    url = buildLocalRootUrl(base, "/rerank");
+    resp = await localFetchJson(url, { method: "POST", body });
+  }
+  if (!resp.ok) {
+    const msg = resp.data?.error?.message || resp.data?.message || resp.rawText.slice(0, 400) || resp.statusText;
+    throw new Error(`Local rerank error (HTTP ${resp.status}) on ${url}: ${msg}`);
+  }
+  const budget = recordUsage({ endpoint: "rerank", apiCalls: 1, provider: "local" });
+  return { data: resp.data || {}, budget };
+}
+
+async function localEmbedPost({ model, texts }) {
+  const base = ensureLocalBaseOrThrow("embed");
+  const url = buildLocalUrl(base, "/v1/embeddings");
+  const resp = await localFetchJson(url, {
+    method: "POST",
+    body: { model, input: texts },
+  });
+  if (!resp.ok) {
+    const msg = resp.data?.error?.message || resp.data?.message || resp.rawText.slice(0, 400) || resp.statusText;
+    throw new Error(`Local embeddings error (HTTP ${resp.status}) on ${url}: ${msg}`);
+  }
+  const items = Array.isArray(resp.data?.data) ? resp.data.data : null;
+  if (!items || items.length !== texts.length) {
+    throw new Error(
+      `Unexpected local /v1/embeddings response shape: expected ${texts.length} entries in data[], got ${items ? items.length : typeof resp.data?.data}.`,
+    );
+  }
+  const sorted = [...items].sort((a, b) => Number(a.index ?? 0) - Number(b.index ?? 0));
+  const vectors = sorted.map((item) => item.embedding);
+  const budget = recordUsage({ endpoint: "embed", apiCalls: 1, provider: "local" });
+  return { vectors, budget };
+}
+
+async function localChatPost({ model, prompt, system, documents, temperature, maxTokens }) {
+  const base = ensureLocalBaseOrThrow("chat");
+  const url = buildLocalUrl(base, "/v1/chat/completions");
+  const messages = [];
+  const systemParts = [];
+  if (typeof system === "string" && system.trim()) {
+    systemParts.push(system.trim());
+  }
+  if (documents && documents.length > 0) {
+    const formattedDocs = documents
+      .map((doc, idx) => {
+        const id = doc.id || `doc-${idx}`;
+        const body = typeof doc.data === "string" ? doc.data : JSON.stringify(doc.data);
+        return `[${id}] ${body}`;
+      })
+      .join("\n\n");
+    systemParts.push(`Use the following reference documents to ground your response and cite their IDs when relevant:\n\n${formattedDocs}`);
+  }
+  if (systemParts.length > 0) {
+    messages.push({ role: "system", content: systemParts.join("\n\n") });
+  }
+  messages.push({ role: "user", content: prompt });
+
+  const resp = await localFetchJson(url, {
+    method: "POST",
+    body: {
+      model,
+      messages,
+      temperature,
+      max_tokens: maxTokens,
+    },
+  });
+  if (!resp.ok) {
+    const msg = resp.data?.error?.message || resp.data?.message || resp.rawText.slice(0, 400) || resp.statusText;
+    throw new Error(`Local chat error (HTTP ${resp.status}) on ${url}: ${msg}`);
+  }
+  const choice = Array.isArray(resp.data?.choices) ? resp.data.choices[0] : null;
+  const rawContent = choice?.message?.content;
+  let text = "";
+  if (typeof rawContent === "string") {
+    text = rawContent;
+  } else if (Array.isArray(rawContent)) {
+    text = rawContent
+      .filter((part) => part && part.type === "text" && typeof part.text === "string")
+      .map((part) => part.text)
+      .join("");
+  }
+  const budget = recordUsage({ endpoint: "chat", apiCalls: 1, provider: "local" });
+  return {
+    text,
+    citations: [],
+    finish_reason: choice?.finish_reason || null,
+    usage: resp.data?.usage || null,
+    budget,
+  };
 }
 
 function normalizeDocuments(documents) {
@@ -638,12 +892,21 @@ function computeRrfScores(bm25Indices, semIndices, k = RRF_K) {
   return fused;
 }
 
-async function embedWithCache({ model, inputType, texts, truncate, overrideCap, maxEmbedCalls }) {
+async function embedWithCache({
+  model,
+  inputType,
+  texts,
+  truncate,
+  overrideCap,
+  maxEmbedCalls,
+  provider = "cohere",
+}) {
   if (!Array.isArray(texts)) {
     throw new Error("'texts' must be an array of strings.");
   }
   if (texts.length === 0) {
     return {
+      provider,
       model,
       input_type: inputType,
       total: 0,
@@ -664,7 +927,7 @@ async function embedWithCache({ model, inputType, texts, truncate, overrideCap, 
     if (typeof text !== "string") {
       throw new Error(`Text at index ${i} must be a string.`);
     }
-    const key = cacheKey(model, inputType, text);
+    const key = cacheKey(model, inputType, text, provider);
     if (Array.isArray(cache[key])) {
       vectors[i] = cache[key];
       cacheHits += 1;
@@ -686,26 +949,37 @@ async function embedWithCache({ model, inputType, texts, truncate, overrideCap, 
         `Embedding guard blocked this request: ${missingEntries.length} uncached texts require ${batchesNeeded} API call(s), exceeding max_embed_calls=${maxEmbedCalls}. Increase max_embed_calls, narrow the corpus/path_prefix, or use mode: 'bm25' / 'bm25_rerank'.`,
       );
     }
-    ensureCapAvailableOrThrow(batchesNeeded, overrideCap);
+    if (provider !== "local") {
+      ensureCapAvailableOrThrow(batchesNeeded, overrideCap);
+    }
     for (let offset = 0; offset < missingEntries.length; offset += MAX_EMBED_BATCH_SIZE) {
       const batch = missingEntries.slice(offset, offset + MAX_EMBED_BATCH_SIZE);
-      const body = {
-        model,
-        input_type: inputType,
-        embedding_types: ["float"],
-        texts: batch.map(([, entry]) => entry.text),
-      };
-      if (truncate) {
-        body.truncate = truncate;
-      }
-      const resp = await coherePost("/v2/embed", "embed", body, { overrideCap });
-      apiCalls += 1;
-      budget = resp.budget;
-      const floatVectors = resp.data?.embeddings?.float;
-      if (!Array.isArray(floatVectors) || floatVectors.length !== batch.length) {
-        throw new Error(
-          `Unexpected /v2/embed response shape: expected ${batch.length} float vectors, got ${Array.isArray(floatVectors) ? floatVectors.length : typeof floatVectors}.`,
-        );
+      const batchTexts = batch.map(([, entry]) => entry.text);
+      let floatVectors;
+      if (provider === "local") {
+        const resp = await localEmbedPost({ model, texts: batchTexts });
+        apiCalls += 1;
+        budget = resp.budget;
+        floatVectors = resp.vectors;
+      } else {
+        const body = {
+          model,
+          input_type: inputType,
+          embedding_types: ["float"],
+          texts: batchTexts,
+        };
+        if (truncate) {
+          body.truncate = truncate;
+        }
+        const resp = await coherePost("/v2/embed", "embed", body, { overrideCap });
+        apiCalls += 1;
+        budget = resp.budget;
+        floatVectors = resp.data?.embeddings?.float;
+        if (!Array.isArray(floatVectors) || floatVectors.length !== batch.length) {
+          throw new Error(
+            `Unexpected /v2/embed response shape: expected ${batch.length} float vectors, got ${Array.isArray(floatVectors) ? floatVectors.length : typeof floatVectors}.`,
+          );
+        }
       }
       for (let j = 0; j < batch.length; j += 1) {
         const [key, entry] = batch[j];
@@ -720,10 +994,11 @@ async function embedWithCache({ model, inputType, texts, truncate, overrideCap, 
   }
 
   if (cacheHits > 0) {
-    budget = recordUsage({ cacheHits });
+    budget = recordUsage({ cacheHits, provider });
   }
 
   return {
+    provider,
     model,
     input_type: inputType,
     total: texts.length,
@@ -739,30 +1014,42 @@ async function handleRerank(args) {
   if (typeof query !== "string" || !query.trim()) {
     throw new Error("'query' must be a non-empty string.");
   }
+  const provider = resolveProvider(args.provider, "rerank");
+  const model =
+    typeof args.model === "string" && args.model.trim()
+      ? args.model.trim()
+      : getDefaultModel("rerank", provider);
   const docs = normalizeDocuments(args.documents);
   if (docs.length === 0) {
     return {
-      model: args.model || "rerank-v3.5",
+      provider,
+      model,
       results: [],
       meta: { billed_units: null },
       budget: buildBudgetSummary(),
     };
   }
-  const model = typeof args.model === "string" && args.model.trim() ? args.model.trim() : "rerank-v3.5";
   const topN = Number.isInteger(args.top_n) && args.top_n > 0 ? Math.min(args.top_n, docs.length) : Math.min(8, docs.length);
   const overrideCap = Boolean(args.override_cap);
+  const docTexts = docs.map((d) => d.text);
 
-  const body = {
-    model,
-    query,
-    documents: docs.map((d) => d.text),
-    top_n: topN,
-  };
-  if (Number.isInteger(args.max_tokens_per_doc) && args.max_tokens_per_doc > 0) {
-    body.max_tokens_per_doc = args.max_tokens_per_doc;
+  let data;
+  let budget;
+  if (provider === "local") {
+    ({ data, budget } = await localRerankPost({ model, query, documents: docTexts, topN }));
+  } else {
+    const body = {
+      model,
+      query,
+      documents: docTexts,
+      top_n: topN,
+    };
+    if (Number.isInteger(args.max_tokens_per_doc) && args.max_tokens_per_doc > 0) {
+      body.max_tokens_per_doc = args.max_tokens_per_doc;
+    }
+    ({ data, budget } = await coherePost("/v2/rerank", "rerank", body, { overrideCap }));
   }
 
-  const { data, budget } = await coherePost("/v2/rerank", "rerank", body, { overrideCap });
   const results = Array.isArray(data.results)
     ? data.results.map((item) => {
         const src = docs[item.index] || { index: item.index, text: item.document?.text ?? "" };
@@ -778,6 +1065,7 @@ async function handleRerank(args) {
     : [];
 
   return {
+    provider,
     model,
     results,
     meta: data.meta || null,
@@ -786,13 +1074,18 @@ async function handleRerank(args) {
 }
 
 async function handleEmbed(args) {
-  const model = typeof args.model === "string" && args.model.trim() ? args.model.trim() : "embed-v4.0";
+  const provider = resolveProvider(args.provider, "embed");
+  const model =
+    typeof args.model === "string" && args.model.trim()
+      ? args.model.trim()
+      : getDefaultModel("embed", provider);
   const inputType = typeof args.input_type === "string" && args.input_type.trim() ? args.input_type.trim() : "search_document";
   const includeVectors = args.include_vectors !== false;
   const overrideCap = Boolean(args.override_cap);
   const truncate = typeof args.truncate === "string" && args.truncate.trim() ? args.truncate.trim() : undefined;
 
   const result = await embedWithCache({
+    provider,
     model,
     inputType,
     texts: args.texts,
@@ -801,6 +1094,7 @@ async function handleEmbed(args) {
   });
 
   const payload = {
+    provider: result.provider,
     model: result.model,
     input_type: result.input_type,
     total: result.total,
@@ -820,10 +1114,23 @@ async function handleEmbedSearch(args) {
   if (typeof query !== "string" || !query.trim()) {
     throw new Error("'query' must be a non-empty string.");
   }
+  const embedProvider = resolveProvider(args.embed_provider ?? args.provider, "embed");
+  const rerankProvider = resolveProvider(args.rerank_provider ?? args.provider, "rerank");
+  const embedModel =
+    typeof args.embed_model === "string" && args.embed_model.trim()
+      ? args.embed_model.trim()
+      : getDefaultModel("embed", embedProvider);
+  const rerankModel =
+    typeof args.rerank_model === "string" && args.rerank_model.trim()
+      ? args.rerank_model.trim()
+      : getDefaultModel("rerank", rerankProvider);
+
   const docs = normalizeDocuments(args.documents);
   if (docs.length === 0) {
     return {
-      embed_model: args.embed_model || "embed-v4.0",
+      embed_provider: embedProvider,
+      embed_model: embedModel,
+      rerank_provider: null,
       reranked: false,
       cache_hits: 0,
       api_calls: 0,
@@ -831,19 +1138,19 @@ async function handleEmbedSearch(args) {
       budget: buildBudgetSummary(),
     };
   }
-  const embedModel = typeof args.embed_model === "string" && args.embed_model.trim() ? args.embed_model.trim() : "embed-v4.0";
   const topK = Number.isInteger(args.top_k) && args.top_k > 0 ? Math.min(args.top_k, docs.length) : Math.min(10, docs.length);
   const doRerank = Boolean(args.rerank);
-  const rerankModel = typeof args.rerank_model === "string" && args.rerank_model.trim() ? args.rerank_model.trim() : "rerank-v3.5";
   const overrideCap = Boolean(args.override_cap);
 
   const docEmbed = await embedWithCache({
+    provider: embedProvider,
     model: embedModel,
     inputType: "search_document",
     texts: docs.map((d) => d.text),
     overrideCap,
   });
   const queryEmbed = await embedWithCache({
+    provider: embedProvider,
     model: embedModel,
     inputType: "search_query",
     texts: [query],
@@ -877,6 +1184,7 @@ async function handleEmbedSearch(args) {
         ? Math.min(args.rerank_top_n, scored.length)
         : Math.min(5, scored.length);
     const rr = await handleRerank({
+      provider: rerankProvider,
       model: rerankModel,
       query,
       documents: scored.map((item) => ({
@@ -905,7 +1213,9 @@ async function handleEmbedSearch(args) {
   }
 
   return {
+    embed_provider: embedProvider,
     embed_model: embedModel,
+    rerank_provider: reranked ? rerankProvider : null,
     rerank_model: reranked ? rerankModel : null,
     reranked,
     cache_hits: totalCacheHits,
@@ -920,10 +1230,31 @@ async function handleChat(args) {
   if (typeof prompt !== "string" || !prompt.trim()) {
     throw new Error("'prompt' must be a non-empty string.");
   }
-  const model = typeof args.model === "string" && args.model.trim() ? args.model.trim() : "command-a-03-2025";
+  const provider = resolveProvider(args.provider, "chat");
+  const model =
+    typeof args.model === "string" && args.model.trim()
+      ? args.model.trim()
+      : getDefaultModel("chat", provider);
   const temperature = typeof args.temperature === "number" ? args.temperature : 0.2;
   const maxTokens = Number.isInteger(args.max_tokens) && args.max_tokens > 0 ? args.max_tokens : 1024;
   const overrideCap = Boolean(args.override_cap);
+  const chatDocs = normalizeChatDocuments(args.documents);
+
+  if (provider === "local") {
+    const localResp = await localChatPost({
+      model,
+      prompt,
+      system: args.system,
+      documents: chatDocs,
+      temperature,
+      maxTokens,
+    });
+    return {
+      provider,
+      model,
+      ...localResp,
+    };
+  }
 
   const messages = [];
   if (typeof args.system === "string" && args.system.trim()) {
@@ -937,7 +1268,6 @@ async function handleChat(args) {
     temperature,
     max_tokens: maxTokens,
   };
-  const chatDocs = normalizeChatDocuments(args.documents);
   if (chatDocs && chatDocs.length > 0) {
     body.documents = chatDocs;
   }
@@ -950,6 +1280,7 @@ async function handleChat(args) {
     .join("");
 
   return {
+    provider,
     model,
     text,
     citations: Array.isArray(data.message?.citations) ? data.message.citations : [],
@@ -987,7 +1318,11 @@ async function handleCorpusIndex(args) {
   const maxFiles = clampInt(args.max_files, 500, 1, 5000);
   const maxFileBytes = clampInt(args.max_file_bytes, 524_288, 1024, 10_485_760);
   const shouldEmbed = Boolean(args.embed);
-  const embedModel = typeof args.embed_model === "string" && args.embed_model.trim() ? args.embed_model.trim() : "embed-v4.0";
+  const embedProvider = resolveProvider(args.embed_provider ?? args.provider, "embed");
+  const embedModel =
+    typeof args.embed_model === "string" && args.embed_model.trim()
+      ? args.embed_model.trim()
+      : getDefaultModel("embed", embedProvider);
   const maxEmbedCalls =
     Number.isInteger(args.max_embed_calls) && args.max_embed_calls >= 0 ? args.max_embed_calls : 25;
   const overrideCap = Boolean(args.override_cap);
@@ -1076,7 +1411,14 @@ async function handleCorpusIndex(args) {
     indexed_at: indexedAt,
     chunk_chars: chunkChars,
     chunk_overlap_chars: chunkOverlapChars,
-    embedded: Boolean(canReuseChunks && existing.embedded && existing.embed_model === embedModel && filesNewlyIndexed === 0),
+    embedded: Boolean(
+      canReuseChunks &&
+        existing.embedded &&
+        existing.embed_model === embedModel &&
+        (existing.embed_provider || "cohere") === embedProvider &&
+        filesNewlyIndexed === 0,
+    ),
+    embed_provider: shouldEmbed ? embedProvider : existing?.embed_provider || null,
     embed_model: shouldEmbed ? embedModel : existing?.embed_model || null,
     files: indexedFiles,
     chunks: allChunks,
@@ -1091,6 +1433,7 @@ async function handleCorpusIndex(args) {
 
   if (shouldEmbed && allChunks.length > 0) {
     const embedResult = await embedWithCache({
+      provider: embedProvider,
       model: embedModel,
       inputType: "search_document",
       texts: allChunks.map((c) => c.text),
@@ -1101,6 +1444,7 @@ async function handleCorpusIndex(args) {
     apiCalls = embedResult.api_calls;
     budget = embedResult.budget;
     corpusRecord.embedded = true;
+    corpusRecord.embed_provider = embedProvider;
     corpusRecord.embed_model = embedModel;
     writeJsonAtomic(filePath, corpusRecord);
   }
@@ -1116,6 +1460,7 @@ async function handleCorpusIndex(args) {
     files_skipped_large: walkResult.filesSkippedLarge,
     total_chunks: allChunks.length,
     embedded: corpusRecord.embedded,
+    embed_provider: corpusRecord.embed_provider,
     embed_model: corpusRecord.embed_model,
     cache_hits: cacheHits,
     api_calls: apiCalls,
@@ -1138,11 +1483,19 @@ async function handleCorpusSearch(args) {
   const topN = clampInt(args.top_n, 8, 1, 100);
   const bm25Candidates = clampInt(args.bm25_candidates, 40, 1, 100);
   const doRerank = args.rerank !== undefined ? Boolean(args.rerank) : mode === "bm25_rerank";
-  const rerankModel = typeof args.rerank_model === "string" && args.rerank_model.trim() ? args.rerank_model.trim() : "rerank-v3.5";
+  const embedProvider = resolveProvider(args.embed_provider ?? args.provider, "embed");
+  const rerankProvider = resolveProvider(args.rerank_provider ?? args.provider, "rerank");
+  const rerankModel =
+    typeof args.rerank_model === "string" && args.rerank_model.trim()
+      ? args.rerank_model.trim()
+      : getDefaultModel("rerank", rerankProvider);
+  const corpusEmbedProvider = corpus.embed_provider || "cohere";
   const embedModel =
     typeof args.embed_model === "string" && args.embed_model.trim()
       ? args.embed_model.trim()
-      : corpus.embed_model || "embed-v4.0";
+      : corpus.embed_model && corpusEmbedProvider === embedProvider
+        ? corpus.embed_model
+        : getDefaultModel("embed", embedProvider);
   const maxEmbedCalls =
     Number.isInteger(args.max_embed_calls) && args.max_embed_calls >= 0 ? args.max_embed_calls : 10;
   const overrideCap = Boolean(args.override_cap);
@@ -1216,6 +1569,7 @@ async function handleCorpusSearch(args) {
 
     const candidates = ranked.slice(0, bm25Candidates);
     const rr = await handleRerank({
+      provider: rerankProvider,
       model: rerankModel,
       query,
       documents: candidates.map((item) => ({ text: item.chunk.text, source: item.chunk.source })),
@@ -1242,6 +1596,7 @@ async function handleCorpusSearch(args) {
       corpus_name: corpusName,
       mode,
       reranked: true,
+      rerank_provider: rerankProvider,
       rerank_model: rerankModel,
       total_chunks_searched: chunks.length,
       candidates_considered: candidates.length,
@@ -1254,6 +1609,7 @@ async function handleCorpusSearch(args) {
 
   // mode is "hybrid" or "semantic"
   const docEmbed = await embedWithCache({
+    provider: embedProvider,
     model: embedModel,
     inputType: "search_document",
     texts: chunks.map((c) => c.text),
@@ -1262,6 +1618,7 @@ async function handleCorpusSearch(args) {
   });
   const remainingEmbedCalls = Math.max(0, maxEmbedCalls - docEmbed.api_calls);
   const queryEmbed = await embedWithCache({
+    provider: embedProvider,
     model: embedModel,
     inputType: "search_query",
     texts: [query],
@@ -1309,6 +1666,7 @@ async function handleCorpusSearch(args) {
   if (doRerank && pool.length > 0) {
     const rerankPool = pool.slice(0, Math.min(bm25Candidates, pool.length));
     const rr = await handleRerank({
+      provider: rerankProvider,
       model: rerankModel,
       query,
       documents: rerankPool.map((item) => ({ text: item.chunk.text, source: item.chunk.source })),
@@ -1338,7 +1696,9 @@ async function handleCorpusSearch(args) {
       corpus_name: corpusName,
       mode,
       reranked: true,
+      embed_provider: embedProvider,
       embed_model: embedModel,
+      rerank_provider: rerankProvider,
       rerank_model: rerankModel,
       total_chunks_searched: chunks.length,
       candidates_considered: rerankPool.length,
@@ -1367,6 +1727,7 @@ async function handleCorpusSearch(args) {
     corpus_name: corpusName,
     mode,
     reranked: false,
+    embed_provider: embedProvider,
     embed_model: embedModel,
     total_chunks_searched: chunks.length,
     candidates_considered: pool.length,
@@ -1430,11 +1791,12 @@ function handleCorpusManage(args) {
       samplePaths.push(fileMeta.source);
     }
   }
-  const embedModel = corpus.embed_model || "embed-v4.0";
+  const embedProvider = corpus.embed_provider || "cohere";
+  const embedModel = corpus.embed_model || getDefaultModel("embed", embedProvider);
   const cache = loadEmbedCache();
   let cachedChunks = 0;
   for (const ch of corpus.chunks) {
-    const key = cacheKey(embedModel, "search_document", ch.text);
+    const key = cacheKey(embedModel, "search_document", ch.text, embedProvider);
     if (Array.isArray(cache[key])) {
       cachedChunks += 1;
     }
@@ -1454,6 +1816,7 @@ function handleCorpusManage(args) {
     file_count: Array.isArray(corpus.files) ? corpus.files.length : 0,
     total_chunks: corpus.chunks.length,
     embedded: Boolean(corpus.embedded),
+    embed_provider: embedProvider,
     embed_model: embedModel,
     cached_chunks: cachedChunks,
     size_bytes: sizeBytes,
@@ -1462,9 +1825,109 @@ function handleCorpusManage(args) {
   };
 }
 
+function summarizeLocalBackends() {
+  return {
+    chat: {
+      configured: Boolean(getLocalBase("chat")),
+      base_url: getLocalBase("chat") || null,
+      default_model: getLocalDefaultModel("chat"),
+    },
+    embed: {
+      configured: Boolean(getLocalBase("embed")),
+      base_url: getLocalBase("embed") || null,
+      default_model: getLocalDefaultModel("embed"),
+    },
+    rerank: {
+      configured: Boolean(getLocalBase("rerank")),
+      base_url: getLocalBase("rerank") || null,
+      default_model: getLocalDefaultModel("rerank"),
+    },
+    api_key_configured: Boolean(getLocalApiKey()),
+  };
+}
+
+async function probeLocalEndpoint(baseUrl, timeoutMs) {
+  const modelsUrl = buildLocalUrl(baseUrl, "/v1/models");
+  try {
+    let resp = await localFetchJson(modelsUrl, { method: "GET", timeoutMs });
+    let usedEndpoint = modelsUrl;
+    if (resp.status === 404) {
+      const ollamaUrl = buildLocalRootUrl(baseUrl, "/api/tags");
+      resp = await localFetchJson(ollamaUrl, { method: "GET", timeoutMs });
+      usedEndpoint = ollamaUrl;
+    }
+    if (!resp.ok) {
+      return {
+        reachable: false,
+        status: resp.status,
+        endpoint: usedEndpoint,
+        models: [],
+        error: resp.data?.error?.message || resp.data?.message || resp.statusText,
+      };
+    }
+    let rawModels = [];
+    if (Array.isArray(resp.data?.data)) {
+      rawModels = resp.data.data.map((m) => m?.id).filter((id) => typeof id === "string");
+    } else if (Array.isArray(resp.data?.models)) {
+      rawModels = resp.data.models
+        .map((m) => (typeof m?.name === "string" ? m.name : typeof m?.model === "string" ? m.model : null))
+        .filter(Boolean);
+    }
+    const maxListed = 50;
+    return {
+      reachable: true,
+      status: resp.status,
+      endpoint: usedEndpoint,
+      models: rawModels.slice(0, maxListed),
+      truncated_count: Math.max(0, rawModels.length - maxListed),
+    };
+  } catch (err) {
+    return {
+      reachable: false,
+      status: null,
+      endpoint: modelsUrl,
+      models: [],
+      error: err.message || String(err),
+    };
+  }
+}
+
+async function handleBackendsStatus(args) {
+  const doProbe = args.probe !== false;
+  const timeoutMs = clampInt(args.timeout_ms, 3000, 500, 15_000);
+  const budget = buildBudgetSummary();
+  const local = summarizeLocalBackends();
+  const probes = {};
+
+  if (doProbe) {
+    const uniqueBases = Array.from(
+      new Set([local.chat.base_url, local.embed.base_url, local.rerank.base_url].filter(Boolean)),
+    );
+    await Promise.all(
+      uniqueBases.map(async (baseUrl) => {
+        probes[baseUrl] = await probeLocalEndpoint(baseUrl, timeoutMs);
+      }),
+    );
+  }
+
+  return {
+    default_provider: getDefaultProvider(),
+    cloud: {
+      api_base: getApiBase(),
+      api_key_configured: Boolean(getApiKey()),
+      remaining_calls: budget.remaining_calls,
+      monthly_cap: budget.monthly_cap,
+    },
+    local,
+    probes,
+  };
+}
+
 function handleBudgetStatus() {
   return {
     ...buildBudgetSummary(),
+    default_provider: getDefaultProvider(),
+    local_backends: summarizeLocalBackends(),
     cache: getCacheStats(),
     corpora_count: listCorpusFiles().length,
     data_dir: DATA_DIR,
@@ -1484,9 +1947,22 @@ const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "cohere_backends_status",
+    description:
+      "Inspect Cohere Cloud and local OpenAI/rerank backend configuration (Ollama, llama-swap/llama-server, GPUStack, LocalAI, LM Studio, Infinity, vLLM) and optionally probe /v1/models (falling back to Ollama /api/tags). Makes 0 cloud API calls.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        probe: { type: "boolean", description: "Probe configured local backend URLs (default true)." },
+        timeout_ms: { type: "integer", description: "Per-endpoint probe timeout in ms (default 3000, range 500-15000)." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "cohere_rerank",
     description:
-      "Rerank locally pre-filtered candidate documents against a query using Cohere v2 /v2/rerank (default rerank-v3.5). Accepts strings or { text, id?, source? } objects and preserves metadata. Costs 1 API call.",
+      "Rerank candidate documents against a query via Cohere v2 /v2/rerank (default rerank-v3.5) or a local /v1/rerank (/rerank fallback) backend (default bge-reranker-v2-m3). Preserves { id, source, text }. Local calls cost 0 cloud quota.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1510,9 +1986,14 @@ const TOOL_DEFINITIONS = [
           },
         },
         top_n: { type: "integer", description: "Maximum number of top results to return (default 8)." },
-        model: { type: "string", description: "Cohere rerank model ID (default 'rerank-v3.5')." },
-        max_tokens_per_doc: { type: "integer", description: "Optional max tokens per document before truncation." },
-        override_cap: { type: "boolean", description: "Bypass the monthly call cap guard if true (default false)." },
+        provider: {
+          type: "string",
+          enum: ["cohere", "local", "auto"],
+          description: "Backend provider (defaults to COHERE_DEFAULT_PROVIDER).",
+        },
+        model: { type: "string", description: "Model ID (default 'rerank-v3.5' cloud or COHERE_LOCAL_RERANK_MODEL local)." },
+        max_tokens_per_doc: { type: "integer", description: "Optional max tokens per document before truncation (Cohere Cloud)." },
+        override_cap: { type: "boolean", description: "Bypass the cloud monthly call cap guard if true (default false)." },
       },
       required: ["query", "documents"],
     },
@@ -1520,7 +2001,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "cohere_embed",
     description:
-      "Generate float embeddings via Cohere v2 /v2/embed (default embed-v4.0) with automatic SHA-256 disk caching and batching up to 96 uncached texts per API call.",
+      "Generate float embeddings via Cohere v2 /v2/embed (default embed-v4.0) or local /v1/embeddings (default bge-m3) with provider-namespaced SHA-256 disk caching and batching up to 96 uncached texts per call.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1529,7 +2010,12 @@ const TOOL_DEFINITIONS = [
           items: { type: "string" },
           description: "Texts to embed.",
         },
-        model: { type: "string", description: "Cohere embed model ID (default 'embed-v4.0')." },
+        provider: {
+          type: "string",
+          enum: ["cohere", "local", "auto"],
+          description: "Backend provider (defaults to COHERE_DEFAULT_PROVIDER).",
+        },
+        model: { type: "string", description: "Model ID (default 'embed-v4.0' cloud or COHERE_LOCAL_EMBED_MODEL local)." },
         input_type: {
           type: "string",
           enum: ["search_document", "search_query", "classification", "clustering"],
@@ -1538,13 +2024,13 @@ const TOOL_DEFINITIONS = [
         truncate: {
           type: "string",
           enum: ["NONE", "START", "END"],
-          description: "Optional truncation strategy.",
+          description: "Optional truncation strategy (Cohere Cloud).",
         },
         include_vectors: {
           type: "boolean",
           description: "Set false to return cache/dimension summary without large float arrays (default true).",
         },
-        override_cap: { type: "boolean", description: "Bypass the monthly call cap guard if true (default false)." },
+        override_cap: { type: "boolean", description: "Bypass the cloud monthly call cap guard if true (default false)." },
       },
       required: ["texts"],
     },
@@ -1552,7 +2038,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "cohere_embed_search",
     description:
-      "Semantic retrieval helper: embeds uncached documents (search_document) and query (search_query) via the local SHA-256 cache, ranks locally with cosine similarity, and optionally runs 1 rerank call on the top candidates.",
+      "Semantic retrieval helper: embeds uncached documents and query via the SHA-256 cache (cloud or local), ranks locally with cosine similarity, and optionally reranks top candidates (cloud or local).",
     inputSchema: {
       type: "object",
       properties: {
@@ -1576,11 +2062,26 @@ const TOOL_DEFINITIONS = [
           },
         },
         top_k: { type: "integer", description: "Number of top cosine-similarity matches to keep (default 10)." },
-        embed_model: { type: "string", description: "Embed model ID (default 'embed-v4.0')." },
-        rerank: { type: "boolean", description: "If true, spend 1 /v2/rerank call on the top_k candidates (default false)." },
+        provider: {
+          type: "string",
+          enum: ["cohere", "local", "auto"],
+          description: "Default provider for both embed and rerank steps.",
+        },
+        embed_provider: {
+          type: "string",
+          enum: ["cohere", "local", "auto"],
+          description: "Override provider for embeddings.",
+        },
+        rerank_provider: {
+          type: "string",
+          enum: ["cohere", "local", "auto"],
+          description: "Override provider for reranking.",
+        },
+        embed_model: { type: "string", description: "Embed model ID override." },
+        rerank: { type: "boolean", description: "If true, rerank the top_k candidates (default false)." },
         rerank_top_n: { type: "integer", description: "Number of results to return after reranking (default 5)." },
-        rerank_model: { type: "string", description: "Rerank model ID (default 'rerank-v3.5')." },
-        override_cap: { type: "boolean", description: "Bypass the monthly call cap guard if true (default false)." },
+        rerank_model: { type: "string", description: "Rerank model ID override." },
+        override_cap: { type: "boolean", description: "Bypass the cloud monthly call cap guard if true (default false)." },
       },
       required: ["query", "documents"],
     },
@@ -1588,15 +2089,15 @@ const TOOL_DEFINITIONS = [
   {
     name: "cohere_chat",
     description:
-      "Single-shot Cohere v2 /v2/chat request (default command-a-03-2025) for grounded citation checks (via documents), translation, or concise second opinions. Costs 1 API call; avoid tight loops on a trial key.",
+      "Single-shot chat via Cohere v2 /v2/chat (default command-a-03-2025) or a local OpenAI-compatible /v1/chat/completions backend (default command-r7b / aya-expanse). Supports grounding documents.",
     inputSchema: {
       type: "object",
       properties: {
-        prompt: { type: "string", description: "User prompt to send to Command." },
+        prompt: { type: "string", description: "User prompt." },
         system: { type: "string", description: "Optional system prompt." },
         documents: {
           type: "array",
-          description: "Optional grounding documents (strings or { id?, data } objects) for cited answers.",
+          description: "Optional grounding documents (strings or { id?, data } objects).",
           items: {
             anyOf: [
               { type: "string" },
@@ -1611,10 +2112,15 @@ const TOOL_DEFINITIONS = [
             ],
           },
         },
-        model: { type: "string", description: "Cohere chat model ID (default 'command-a-03-2025')." },
+        provider: {
+          type: "string",
+          enum: ["cohere", "local", "auto"],
+          description: "Backend provider (defaults to COHERE_DEFAULT_PROVIDER).",
+        },
+        model: { type: "string", description: "Model ID (default 'command-a-03-2025' cloud or COHERE_LOCAL_CHAT_MODEL local)." },
         temperature: { type: "number", description: "Sampling temperature (default 0.2)." },
         max_tokens: { type: "integer", description: "Maximum output tokens (default 1024)." },
-        override_cap: { type: "boolean", description: "Bypass the monthly call cap guard if true (default false)." },
+        override_cap: { type: "boolean", description: "Bypass the cloud monthly call cap guard if true (default false)." },
       },
       required: ["prompt"],
     },
@@ -1622,7 +2128,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "cohere_corpus_index",
     description:
-      "Index a local folder into a named corpus saved under PLUGIN_DATA/corpora/ with line-aware chunking and incremental file reuse. Defaults to embed: false (0 API calls) for local BM25 indexing; set embed: true to also pre-populate the SHA-256 embed cache.",
+      "Index a local folder into a named corpus saved under PLUGIN_DATA/corpora/ with line-aware chunking and incremental file reuse. Defaults to embed: false (0 API calls) for local BM25 indexing; set embed: true (cloud or local) to pre-populate the SHA-256 embed cache.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1649,12 +2155,22 @@ const TOOL_DEFINITIONS = [
         max_files: { type: "integer", description: "Maximum matched files to index (default 500, range 1-5000)." },
         max_file_bytes: { type: "integer", description: "Skip files larger than this byte size (default 524288)." },
         embed: { type: "boolean", description: "If true, embed chunks into the local SHA-256 cache (default false = 0 API calls)." },
-        embed_model: { type: "string", description: "Embed model ID when embed=true (default 'embed-v4.0')." },
+        provider: {
+          type: "string",
+          enum: ["cohere", "local", "auto"],
+          description: "Default provider when embed=true.",
+        },
+        embed_provider: {
+          type: "string",
+          enum: ["cohere", "local", "auto"],
+          description: "Override provider when embed=true.",
+        },
+        embed_model: { type: "string", description: "Embed model ID override when embed=true." },
         max_embed_calls: {
           type: "integer",
           description: "Guard limiting uncached embed batch API calls for this run (default 25).",
         },
-        override_cap: { type: "boolean", description: "Bypass the monthly call cap guard if true (default false)." },
+        override_cap: { type: "boolean", description: "Bypass the cloud monthly call cap guard if true (default false)." },
       },
       required: ["corpus_name", "root_dir"],
     },
@@ -1662,7 +2178,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "cohere_corpus_search",
     description:
-      "Search a saved local corpus using 'bm25' (0 calls), 'bm25_rerank' (default, 1 rerank call when BM25 hits exist), 'hybrid' (BM25 + cached Embed v4 + RRF, optional rerank), or 'semantic' (cached Embed v4, optional rerank).",
+      "Search a saved local corpus using 'bm25' (0 calls), 'bm25_rerank' (default), 'hybrid' (BM25 + cached Embed + RRF, optional rerank), or 'semantic' (cached Embed, optional rerank). Supports mixing local embeddings with Cohere Cloud reranking.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1677,13 +2193,28 @@ const TOOL_DEFINITIONS = [
         bm25_candidates: { type: "integer", description: "Candidate pool size from BM25/semantic search (default 40, max 100)." },
         rerank: {
           type: "boolean",
-          description: "Whether to spend 1 /v2/rerank call on candidates (default true for bm25_rerank, false otherwise).",
+          description: "Whether to rerank candidates (default true for bm25_rerank, false otherwise).",
         },
-        rerank_model: { type: "string", description: "Rerank model ID (default 'rerank-v3.5')." },
-        embed_model: { type: "string", description: "Embed model ID for hybrid/semantic modes (default corpus model or 'embed-v4.0')." },
+        provider: {
+          type: "string",
+          enum: ["cohere", "local", "auto"],
+          description: "Default provider for embed and rerank steps.",
+        },
+        embed_provider: {
+          type: "string",
+          enum: ["cohere", "local", "auto"],
+          description: "Override provider for embeddings in hybrid/semantic modes.",
+        },
+        rerank_provider: {
+          type: "string",
+          enum: ["cohere", "local", "auto"],
+          description: "Override provider for reranking.",
+        },
+        rerank_model: { type: "string", description: "Rerank model ID override." },
+        embed_model: { type: "string", description: "Embed model ID override." },
         max_embed_calls: { type: "integer", description: "Guard limiting uncached embed batch API calls (default 10)." },
         path_prefix: { type: "string", description: "Optional forward-slash relative path prefix filter." },
-        override_cap: { type: "boolean", description: "Bypass the monthly call cap guard if true (default false)." },
+        override_cap: { type: "boolean", description: "Bypass the cloud monthly call cap guard if true (default false)." },
       },
       required: ["corpus_name", "query"],
     },
@@ -1726,6 +2257,8 @@ async function handleToolCall(name, args) {
   switch (name) {
     case "cohere_budget_status":
       return handleBudgetStatus();
+    case "cohere_backends_status":
+      return handleBackendsStatus(args || {});
     case "cohere_rerank":
       return handleRerank(args || {});
     case "cohere_embed":

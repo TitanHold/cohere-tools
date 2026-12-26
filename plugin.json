@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "cohere-tools",
   "displayName": "Cohere Tools",
-  "version": "1.1.0",
-  "description": "Local BM25 corpus indexing and trial-safe Cohere v2 MCP tools: Rerank, cached Embed v4 hybrid search, grounded Command A chat, and call guards.",
+  "version": "1.2.0",
+  "description": "Local BM25 corpus indexing and hybrid Cohere v2 + local OpenAI/rerank MCP tools: Rerank, cached Embed search, Command chat, and call guards.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Andrew D. Paolucci (TitanHold.ca)"
@@ -14,8 +14,8 @@
     "url": "https://github.com/TitanHold/cohere-tools"
   },
   "suggestedPrompts": [
-    "Index this folder into a named corpus for local BM25 + Cohere Rerank search",
-    "Search my saved corpus using BM25 + Rerank to find the top matching snippets",
-    "Check my Cohere trial API budget, saved corpora, and embedding cache status"
+    "Check my Cohere trial budget, local backends, and cached embedding status",
+    "Index this folder for BM25 search, then query with local or Cohere Rerank",
+    "Run hybrid search using local embeddings and Cohere Cloud Rerank"
   ]
 }

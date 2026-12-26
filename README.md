@@ -1,11 +1,11 @@
 # Cohere Tools (`cohere-tools`)
 
-Trial-safe [Cohere v2 API](https://docs.cohere.com/) integration for Google Antigravity with zero-dependency local folder indexing, named BM25 corpora, and hybrid RRF retrieval. Pairs a Node.js stdio MCP server (`cohere-tools_cohere`) with a progressive-disclosure `cohere-retrieval` skill so you can get high leverage from a Cohere Trial key without burning its monthly call quota.
+Trial-safe [Cohere v2 API](https://docs.cohere.com/) and local OpenAI/rerank integration for Google Antigravity with zero-dependency local folder indexing, named BM25 corpora, and hybrid RRF retrieval. Pairs a Node.js stdio MCP server (`cohere-tools_cohere`) with a progressive-disclosure `cohere-retrieval` skill so you can stretch a Cohere Trial key or run fully offline against external local model managers (`llama-swap` + `llama-server`, Ollama, GPUStack, LocalAI, LM Studio, Infinity, vLLM).
 
 ## Prerequisites
 
 - **Node.js 20+** on `PATH` (uses built-in `node:*` modules and global `fetch`; no `npm install` required).
-- A **Cohere Trial API key** from <https://dashboard.cohere.com/api-keys>.
+- A **Cohere Trial API key** from <https://dashboard.cohere.com/api-keys> *(optional if you only use local backends)*.
 
 ## Installation
 
@@ -27,45 +27,48 @@ Because this plugin declares the `COHERE_API_KEY` variable, Antigravity leaves i
 2. Enter your `COHERE_API_KEY`.
 3. Enable the plugin.
 
+For local model setup (open-weight `command-r7b` / `aya-expanse`, local embeddings, and `/v1/rerank` servers), see [docs/local-backends.md](docs/local-backends.md).
+
 ## Included MCP Tools
 
-| Tool | Endpoint | Purpose |
+| Tool | Backend(s) | Purpose |
 | :--- | :--- | :--- |
-| `cohere_budget_status` | Local only (0 calls) | Inspect current UTC month call usage, remaining cap, warning state, endpoint breakdown, embedding cache stats, saved corpora count, and whether a key is configured. |
-| `cohere_corpus_index` | Local default (0 calls; optional `/v2/embed`) | Walk and chunk a local folder into a named corpus under `${PLUGIN_DATA}/corpora/` with line-aware overlap and incremental file reuse. Set `embed: true` to pre-cache embeddings (bounded by `max_embed_calls`). |
-| `cohere_corpus_search` | Local BM25 + optional `/v2/embed` / `/v2/rerank` | Query a saved corpus with `bm25`, `bm25_rerank` (default), `hybrid` (BM25 + Embed + RRF), or `semantic` mode, plus optional `path_prefix` filtering. |
+| `cohere_budget_status` | Local only (0 calls) | Inspect current UTC month cloud call usage, `local_calls` counts, remaining cap, warning state, cache stats, saved corpora count, default provider, and local endpoint summary. |
+| `cohere_backends_status` | Local probe (0 cloud calls) | Show cloud + per-capability local config and probe configured local `/v1/models` (or Ollama `/api/tags`) endpoints to list live models. |
+| `cohere_corpus_index` | Local default (0 calls; optional cloud/local `/embed`) | Walk and chunk a local folder into a named corpus under `${PLUGIN_DATA}/corpora/` with line-aware overlap and incremental file reuse. Set `embed: true` and optional `embed_provider`. |
+| `cohere_corpus_search` | Local BM25 + optional cloud/local embed & rerank | Query a saved corpus with `bm25`, `bm25_rerank` (default), `hybrid` (BM25 + Embed + RRF), or `semantic` mode, plus `path_prefix`, `embed_provider`, and `rerank_provider`. |
 | `cohere_corpus_manage` | Local only (0 calls) | `list`, `info` (extension breakdown + cached chunk count), or `delete` saved corpora. |
-| `cohere_rerank` | `POST /v2/rerank` | Rerank locally pre-filtered candidate strings or `{ text, id?, source? }` objects using `rerank-v3.5` (default). |
-| `cohere_embed` | `POST /v2/embed` | Generate `embed-v4.0` float vectors in batches of up to 96 uncached texts with automatic SHA-256 disk caching. |
-| `cohere_embed_search` | `POST /v2/embed` (+ optional `/v2/rerank`) | Cached semantic cosine search over ad-hoc candidate documents, with optional single-call reranking of top candidates. |
-| `cohere_chat` | `POST /v2/chat` | Single-shot grounded chat/citation checks, translation, or concise second opinions via `command-a-03-2025` (default). |
+| `cohere_rerank` | Cohere `/v2/rerank` or local `/v1/rerank` (`/rerank`) | Rerank candidate strings or `{ text, id?, source? }` objects using `rerank-v3.5` (cloud) or `bge-reranker-v2-m3` (local). |
+| `cohere_embed` | Cohere `/v2/embed` or local `/v1/embeddings` | Generate float vectors in batches of up to 96 uncached texts with automatic provider-namespaced SHA-256 disk caching. |
+| `cohere_embed_search` | Cloud/local embed (+ optional cloud/local rerank) | Cached semantic cosine search over ad-hoc candidate documents, supporting split `embed_provider` and `rerank_provider`. |
+| `cohere_chat` | Cohere `/v2/chat` or local `/v1/chat/completions` | Single-shot grounded chat/citation checks, translation, or concise second opinions via `command-a-03-2025` (cloud) or `command-r7b` / `aya-expanse` (local). |
 
 ## Corpus Search Modes
 
-| Mode | API Calls | Behavior |
+| Mode | Cloud API Calls | Behavior |
 | :--- | :--- | :--- |
 | `bm25` | **0** | Pure local BM25 ranking over indexed chunks. |
-| `bm25_rerank` *(default)* | **0 or 1** | Local BM25 picks top `bm25_candidates` (default `40`), then spends 1 `/v2/rerank` call. If BM25 finds 0 lexical matches, returns immediately with 0 calls and a note suggesting `hybrid` or `semantic`. |
-| `hybrid` | Cached embeds + optional **1** rerank | Combines local BM25 with cached `embed-v4.0` cosine scores via Reciprocal Rank Fusion (RRF, `k=60`). Bounded by `max_embed_calls` (default `10`). |
-| `semantic` | Cached embeds + optional **1** rerank | Pure dense cosine similarity via cached `embed-v4.0` vectors. Bounded by `max_embed_calls` (default `10`). |
+| `bm25_rerank` *(default)* | **0 or 1** *(0 if local rerank)* | Local BM25 picks top `bm25_candidates` (default `40`), then runs 1 rerank call. If BM25 finds 0 lexical matches, returns immediately with 0 calls and a note suggesting `hybrid` or `semantic`. |
+| `hybrid` | Cached embeds + optional **1** rerank | Combines local BM25 with cached cosine scores via Reciprocal Rank Fusion (RRF, `k=60`). Supports mixing `embed_provider: "local"` with `rerank_provider: "cohere"`. |
+| `semantic` | Cached embeds + optional **1** rerank | Pure dense cosine similarity via cached vectors. Bounded by `max_embed_calls` (default `10`). |
 
-## Local Cache, Corpora & Monthly Budget Guard
+## Local Cache, Corpora & Budget Guardrails
 
 Persistent state is written atomically inside `${PLUGIN_DATA}` (or `--data-dir` / fallback `~/.gemini/antigravity/plugin-data/cohere-tools`):
 
-- `usage-ledger.json` — UTC monthly (`YYYY-MM`) call counters per endpoint, `cache_hits`, and `last_call_at`.
-- `embed-cache.json` — SHA-256 cache keyed by `model`, `input_type`, and exact text content.
+- `usage-ledger.json` — UTC monthly (`YYYY-MM`) cloud counters (`total_calls`, `endpoints`), separate `local_calls` counters, `cache_hits`, and `last_call_at`.
+- `embed-cache.json` — SHA-256 cache keyed by `model` + `input_type` + exact text (cloud) or `local\0` + `model` + `input_type` + exact text (local) so vector spaces never collide.
 - `corpora/<corpus_name>.json` — Named local corpora with file metadata (`size`, `mtime_ms`, `sha256`), forward-slash relative `source` paths, and 1-based `start_line`/`end_line` chunks.
 
-Environment & per-call guardrails:
+Environment variables:
 
-- `COHERE_MONTHLY_CALL_CAP` — default `950` (soft warning at `800`, or `80%` for custom caps). Pass `override_cap: true` on a tool call to intentionally bypass the guard.
-- `max_embed_calls` — pre-checks uncached batch counts *before* issuing any `/v2/embed` calls on `cohere_corpus_index` (default `25`) and `cohere_corpus_search` (default `10`).
-- `COHERE_API_BASE` — default `https://api.cohere.com` (useful for local mock testing).
+- **Cloud:** `COHERE_API_KEY`, `COHERE_API_BASE` (default `https://api.cohere.com`), `COHERE_MONTHLY_CALL_CAP` (default `950`, soft warning at `800` or `80%`).
+- **Routing:** `COHERE_DEFAULT_PROVIDER` (`cohere` | `local` | `auto`, default `cohere`).
+- **Local:** `COHERE_LOCAL_API_BASE`, `COHERE_LOCAL_CHAT_BASE`, `COHERE_LOCAL_EMBED_BASE`, `COHERE_LOCAL_RERANK_BASE`, `COHERE_LOCAL_API_KEY`, `COHERE_LOCAL_CHAT_MODEL` (`command-r7b`), `COHERE_LOCAL_EMBED_MODEL` (`bge-m3`), `COHERE_LOCAL_RERANK_MODEL` (`bge-reranker-v2-m3`).
 
 ## Development & Testing
 
-Run the zero-dependency smoke test suite against a built-in mock Cohere v2 HTTP server (uses 0 real API calls):
+Run the zero-dependency smoke test suite against built-in mock Cohere v2, OpenAI/rerank, and Ollama/Infinity servers (0 real API calls):
 
 ```bash
 node tests/cohere-mcp.test.mjs
@@ -80,7 +83,7 @@ agy plugin validate --strict .
 ## Trial Key Reminders
 
 - Cohere Trial keys are capped at **1,000 API calls/month** (`20 RPM` Command, `10 RPM` Rerank, `2,000 text inputs/min` Embed) and intended for **non-commercial evaluation and prototyping only**.
-- Review Cohere's current trial-tier data usage terms before sending sensitive, proprietary, or regulated content.
+- Review Cohere's current trial-tier data usage terms before sending sensitive, proprietary, or regulated content; route sensitive workloads to `provider: "local"`.
 
 ## License
 

@@ -131,6 +131,153 @@ function startMockCohereServer() {
   });
 }
 
+function startMockLocalServer() {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw ? JSON.parse(raw) : {};
+      requests.push({
+        method: req.method,
+        url: req.url,
+        auth: req.headers.authorization || "",
+        body,
+      });
+
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/v1/models" && req.method === "GET") {
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [{ id: "command-r7b" }, { id: "bge-m3" }, { id: "bge-reranker-v2-m3" }],
+          }),
+        );
+        return;
+      }
+      if (req.url === "/v1/chat/completions" && req.method === "POST") {
+        const hasSystem = Array.isArray(body.messages) && body.messages[0]?.role === "system";
+        res.end(
+          JSON.stringify({
+            id: "local-ch-1",
+            choices: [
+              {
+                index: 0,
+                finish_reason: "stop",
+                message: {
+                  role: "assistant",
+                  content: `Local response model=${body.model} grounded=${hasSystem}`,
+                },
+              },
+            ],
+            usage: { prompt_tokens: 15, completion_tokens: 6, total_tokens: 21 },
+          }),
+        );
+        return;
+      }
+      if (req.url === "/v1/embeddings" && req.method === "POST") {
+        const inputs = Array.isArray(body.input) ? body.input : [];
+        // Return in reverse index order to verify index sorting
+        const data = inputs
+          .map((text, index) => ({
+            object: "embedding",
+            index,
+            embedding: deterministicVector(String(text)),
+          }))
+          .reverse();
+        res.end(
+          JSON.stringify({
+            object: "list",
+            model: body.model,
+            data,
+            usage: { prompt_tokens: inputs.length * 3, total_tokens: inputs.length * 3 },
+          }),
+        );
+        return;
+      }
+      if (req.url === "/v1/rerank" && req.method === "POST") {
+        const docs = Array.isArray(body.documents) ? body.documents : [];
+        const queryWords = String(body.query || "")
+          .toLowerCase()
+          .split(/\s+/)
+          .filter(Boolean);
+        const scored = docs
+          .map((text, index) => {
+            const hay = String(text).toLowerCase();
+            let hits = 0;
+            for (const w of queryWords) {
+              if (hay.includes(w)) hits += 1;
+            }
+            return { index, relevance_score: Number((0.05 + hits * 0.3).toFixed(4)) };
+          })
+          .sort((a, b) => b.relevance_score - a.relevance_score)
+          .slice(0, body.top_n || docs.length);
+        res.end(JSON.stringify({ id: "local-rr-1", results: scored }));
+        return;
+      }
+
+      res.statusCode = 404;
+      res.end(JSON.stringify({ message: `Unexpected local route: ${req.method} ${req.url}` }));
+    });
+  });
+
+  return new Promise((resolve, reject) => {
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({
+        url: `http://127.0.0.1:${addr.port}`,
+        requests,
+        close: () => new Promise((r) => server.close(() => r())),
+      });
+    });
+  });
+}
+
+function startMockFallbackServer() {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw ? JSON.parse(raw) : {};
+      requests.push({ method: req.method, url: req.url, body });
+      res.setHeader("Content-Type", "application/json");
+
+      if (req.url === "/api/tags" && req.method === "GET") {
+        res.end(JSON.stringify({ models: [{ name: "aya-expanse:8b" }, { name: "command-r7b:latest" }] }));
+        return;
+      }
+      if (req.url === "/rerank" && req.method === "POST") {
+        const docs = Array.isArray(body.documents) ? body.documents : [];
+        res.end(
+          JSON.stringify({
+            id: "inf-rr-1",
+            results: docs.map((_, index) => ({ index, relevance_score: Number((0.9 - index * 0.1).toFixed(2)) })),
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ message: "Not found" }));
+    });
+  });
+
+  return new Promise((resolve, reject) => {
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({
+        url: `http://127.0.0.1:${addr.port}`,
+        requests,
+        close: () => new Promise((r) => server.close(() => r())),
+      });
+    });
+  });
+}
+
 function createMcpClient({ dataDir, env = {} }) {
   const child = spawn(process.execPath, [SERVER_SCRIPT, "--data-dir", dataDir], {
     stdio: ["pipe", "pipe", "pipe"],
@@ -139,6 +286,12 @@ function createMcpClient({ dataDir, env = {} }) {
       COHERE_API_KEY: "",
       COHERE_API_BASE: "",
       COHERE_MONTHLY_CALL_CAP: "",
+      COHERE_DEFAULT_PROVIDER: "",
+      COHERE_LOCAL_API_BASE: "",
+      COHERE_LOCAL_CHAT_BASE: "",
+      COHERE_LOCAL_EMBED_BASE: "",
+      COHERE_LOCAL_RERANK_BASE: "",
+      COHERE_LOCAL_API_KEY: "",
       PLUGIN_DATA: "",
       ...env,
     },
@@ -220,10 +373,15 @@ function parseToolJson(result) {
 
 async function run() {
   const mock = await startMockCohereServer();
+  const mockLocal = await startMockLocalServer();
+  const mockFallback = await startMockFallbackServer();
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cohere-mcp-test-"));
   const dataDirMain = path.join(tempRoot, "main");
   const dataDirCap = path.join(tempRoot, "cap");
   const dataDirNoKey = path.join(tempRoot, "nokey");
+  const dataDirLocal = path.join(tempRoot, "local");
+  const dataDirAuto = path.join(tempRoot, "auto");
+  const dataDirFallback = path.join(tempRoot, "fallback");
   const sampleCorpusDir = path.join(tempRoot, "sample-corpus");
 
   // Populate synthetic corpus directory with code, docs, ignored dirs, and a binary file
@@ -294,6 +452,7 @@ async function run() {
     const toolList = await client.request("tools/list");
     const toolNames = toolList.tools.map((t) => t.name).sort();
     assert.deepEqual(toolNames, [
+      "cohere_backends_status",
       "cohere_budget_status",
       "cohere_chat",
       "cohere_corpus_index",
@@ -631,11 +790,175 @@ async function run() {
     assert.match(noKeyErr.content[0].text, /COHERE_API_KEY is not configured/);
     await noKeyClient.close();
 
+    // 4. Local backend tests (NO COHERE_API_KEY, cap=1, /v1-suffixed local base URL)
+    const localClient = createMcpClient({
+      dataDir: dataDirLocal,
+      env: {
+        COHERE_API_BASE: mock.url,
+        COHERE_API_KEY: "",
+        COHERE_MONTHLY_CALL_CAP: "1",
+        COHERE_LOCAL_API_BASE: `${mockLocal.url}/v1`,
+        COHERE_LOCAL_API_KEY: "local-secret",
+      },
+    });
+    await localClient.request("initialize", { protocolVersion: "2025-03-26" });
+    localClient.notify("notifications/initialized");
+
+    const backendsLocal = parseToolJson(await localClient.callTool("cohere_backends_status"));
+    assert.equal(backendsLocal.local.chat.configured, true);
+    assert.equal(backendsLocal.probes[`${mockLocal.url}/v1`].reachable, true);
+    assert.deepEqual(backendsLocal.probes[`${mockLocal.url}/v1`].models, [
+      "command-r7b",
+      "bge-m3",
+      "bge-reranker-v2-m3",
+    ]);
+
+    const localChat = parseToolJson(
+      await localClient.callTool("cohere_chat", {
+        provider: "local",
+        prompt: "Summarize auth",
+        documents: [{ id: "spec-1", data: "Rotate tokens hourly." }],
+      }),
+    );
+    assert.equal(localChat.provider, "local");
+    assert.equal(localChat.model, "command-r7b");
+    assert.match(localChat.text, /grounded=true/);
+    assert.equal(localChat.budget.total_calls, 0);
+    assert.equal(localChat.budget.local_calls.chat, 1);
+    const localChatReq = mockLocal.requests.find((r) => r.url === "/v1/chat/completions");
+    assert.ok(localChatReq, "Expected /v1/chat/completions without /v1/v1 duplication");
+    assert.equal(localChatReq.auth, "Bearer local-secret");
+
+    // Local embed + cache isolation + /v1 suffix handling
+    const localEmbed1 = parseToolJson(
+      await localClient.callTool("cohere_embed", {
+        provider: "local",
+        texts: ["oauth token", "sha-256 cache"],
+        include_vectors: false,
+      }),
+    );
+    assert.equal(localEmbed1.provider, "local");
+    assert.equal(localEmbed1.api_calls, 1);
+    assert.equal(localEmbed1.cache_hits, 0);
+    assert.equal(localEmbed1.budget.total_calls, 0);
+    assert.equal(localEmbed1.budget.local_calls.embed, 1);
+
+    const reqCountBeforeLocalRepeat = mockLocal.requests.length;
+    const localEmbed2 = parseToolJson(
+      await localClient.callTool("cohere_embed", {
+        provider: "local",
+        texts: ["oauth token", "sha-256 cache"],
+        include_vectors: false,
+      }),
+    );
+    assert.equal(localEmbed2.api_calls, 0);
+    assert.equal(localEmbed2.cache_hits, 2);
+    assert.equal(mockLocal.requests.length, reqCountBeforeLocalRepeat);
+
+    // Local rerank via /v1/rerank
+    const localRerank = parseToolJson(
+      await localClient.callTool("cohere_rerank", {
+        provider: "local",
+        query: "oauth token",
+        documents: ["bake cookies", "oauth token refresh"],
+        top_n: 1,
+      }),
+    );
+    assert.equal(localRerank.provider, "local");
+    assert.equal(localRerank.results[0].index, 1);
+    assert.equal(localRerank.budget.total_calls, 0);
+    assert.equal(localRerank.budget.local_calls.rerank, 1);
+    await localClient.close();
+
+    // 5. Fallback server test: Ollama /api/tags + Infinity /rerank fallback + unreachable port
+    const fbClient = createMcpClient({
+      dataDir: dataDirFallback,
+      env: {
+        COHERE_API_BASE: mock.url,
+        COHERE_LOCAL_CHAT_BASE: mockFallback.url,
+        COHERE_LOCAL_RERANK_BASE: mockFallback.url,
+        COHERE_LOCAL_EMBED_BASE: "http://127.0.0.1:1",
+      },
+    });
+    await fbClient.request("initialize", { protocolVersion: "2025-03-26" });
+    fbClient.notify("notifications/initialized");
+
+    const fbStatus = parseToolJson(
+      await fbClient.callTool("cohere_backends_status", { timeout_ms: 800 }),
+    );
+    assert.equal(fbStatus.probes[mockFallback.url].reachable, true);
+    assert.match(fbStatus.probes[mockFallback.url].endpoint, /\/api\/tags$/);
+    assert.deepEqual(fbStatus.probes[mockFallback.url].models, ["aya-expanse:8b", "command-r7b:latest"]);
+    assert.equal(fbStatus.probes["http://127.0.0.1:1"].reachable, false);
+
+    const fbRerank = parseToolJson(
+      await fbClient.callTool("cohere_rerank", {
+        provider: "local",
+        query: "test",
+        documents: ["first", "second"],
+      }),
+    );
+    assert.equal(fbRerank.provider, "local");
+    assert.equal(fbRerank.results.length, 2);
+    assert.ok(mockFallback.requests.some((r) => r.url === "/rerank"));
+    await fbClient.close();
+
+    // 6. Hybrid split test + COHERE_DEFAULT_PROVIDER=auto
+    const cloudReqBeforeHybridSplit = mock.requests.length;
+    const localReqBeforeHybridSplit = mockLocal.requests.length;
+    const autoClient = createMcpClient({
+      dataDir: dataDirAuto,
+      env: {
+        COHERE_API_BASE: mock.url,
+        COHERE_API_KEY: "test-key-auto",
+        COHERE_DEFAULT_PROVIDER: "auto",
+        COHERE_LOCAL_EMBED_BASE: mockLocal.url,
+      },
+    });
+    await autoClient.request("initialize", { protocolVersion: "2025-03-26" });
+    autoClient.notify("notifications/initialized");
+
+    // Corpus index (embed: false) then hybrid search: auto resolves embed->local, rerank->cohere!
+    parseToolJson(
+      await autoClient.callTool("cohere_corpus_index", {
+        corpus_name: "hybrid-split",
+        root_dir: sampleCorpusDir,
+        chunk_chars: 500,
+        chunk_overlap_chars: 80,
+      }),
+    );
+    const splitSearch = parseToolJson(
+      await autoClient.callTool("cohere_corpus_search", {
+        corpus_name: "hybrid-split",
+        query: "oauth bearer token",
+        mode: "hybrid",
+        rerank: true,
+        top_n: 2,
+      }),
+    );
+    assert.equal(splitSearch.embed_provider, "local");
+    assert.equal(splitSearch.rerank_provider, "cohere");
+    assert.equal(splitSearch.reranked, true);
+    assert.equal(mock.requests.length, cloudReqBeforeHybridSplit + 1); // ONLY 1 cloud rerank call!
+    assert.equal(mockLocal.requests.length, localReqBeforeHybridSplit + 2); // doc embed + query embed
+    assert.equal(splitSearch.budget.total_calls, 1);
+    assert.equal(splitSearch.budget.local_calls.embed, 2);
+
+    // Ensure auto routes chat to cohere cloud when COHERE_LOCAL_CHAT_BASE is unset
+    const autoChat = parseToolJson(
+      await autoClient.callTool("cohere_chat", { prompt: "check auto fallback" }),
+    );
+    assert.equal(autoChat.provider, "cohere");
+    assert.equal(autoChat.budget.total_calls, 2);
+    await autoClient.close();
+
     console.log("ALL SMOKE TESTS PASSED");
     console.log(
       JSON.stringify(
         {
-          total_mock_requests: mock.requests.length,
+          total_cloud_mock_requests: mock.requests.length,
+          total_local_mock_requests: mockLocal.requests.length,
+          total_fallback_mock_requests: mockFallback.requests.length,
           main_final_status: finalStatus,
           stderr_main_len: client.getStderr().length,
         },
@@ -645,6 +968,8 @@ async function run() {
     );
   } finally {
     await mock.close();
+    await mockLocal.close();
+    await mockFallback.close();
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 }

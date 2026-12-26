@@ -1,8 +1,8 @@
 {
   "name": "@titanhold/cohere-tools",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
-  "description": "Zero-dependency Cohere v2 stdio MCP server and Antigravity plugin with local BM25 corpus indexing, SHA-256 embedding cache, and monthly trial call guards.",
+  "description": "Zero-dependency Cohere v2 and local OpenAI/rerank stdio MCP server and Antigravity plugin with local BM25 corpus indexing, SHA-256 embedding cache, and monthly trial call guards.",
   "type": "module",
   "license": "MIT",
   "author": "Andrew D. Paolucci (TitanHold.ca)",
