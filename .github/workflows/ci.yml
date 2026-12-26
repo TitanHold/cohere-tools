@@ -5,21 +5,33 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        node-version: ["20", "22"]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: ${{ matrix.node-version }}
+
+      - name: Verify manifest JSON and version parity
+        run: node -e "const fs=require('fs');const pkg=JSON.parse(fs.readFileSync('package.json','utf8'));const plg=JSON.parse(fs.readFileSync('plugin.json','utf8'));JSON.parse(fs.readFileSync('mcp_config.json','utf8'));const src=fs.readFileSync('scripts/cohere-mcp.mjs','utf8');const m=src.match(/SERVER_VERSION = \"([^\"]+)\"/);if(!m)throw new Error('Missing SERVER_VERSION');if(pkg.version!==plg.version||pkg.version!==m[1])throw new Error('Version mismatch: '+pkg.version+'/'+plg.version+'/'+m[1]);console.log('Manifest & version parity OK:',pkg.version);"
 
       - name: Run MCP smoke tests
-        run: node tests/cohere-mcp.test.mjs
+        run: npm test

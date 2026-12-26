@@ -1,4 +1,4 @@
-# Local Backends Guide (`cohere-tools` v1.2.0)
+# Local Backends Guide (`cohere-tools` v1.2.1)
 
 `cohere-tools` can route `chat`, `embed`, and `rerank` independently between **Cohere Cloud v2** and any local **OpenAI-compatible** (`/v1/chat/completions`, `/v1/embeddings`) + **Cohere-compatible rerank** (`/v1/rerank` or `/rerank`) backend.
 
@@ -6,7 +6,7 @@ Local calls are tracked separately under `local_calls` in `usage-ledger.json`, n
 
 ## Which Cohere Models Run Locally?
 
-- **Open-weight (local via GGUF / Hugging Face):** `command-r7b`, `aya-expanse` (8B / 32B), `aya-23`, `command-r` (35B), `command-r-plus` (104B), and `command-a` (111B). Review each Hugging Face model card's license before commercial use.
+- **Open-weight (local via GGUF / Hugging Face):** `north-mini-code-1.0` (30B/3B MoE, Apache 2.0), `command-r7b`, `tiny-aya-*` (3.35B, 70 languages), `aya-expanse` (8B / 32B), `aya-23`, `command-r` (35B), `command-r-plus` (104B), and `command-a` (111B). Review each Hugging Face model card's license before commercial use.
 - **Proprietary (cloud-only):** Cohere Embed (`embed-v4.0`) and Cohere Rerank (`rerank-v3.5`) weights are not publicly released as open weights. Use open-weight drop-ins locally (`bge-m3`, `nomic-embed-text`, `bge-reranker-v2-m3`, `jina-reranker-v2-base-multilingual`), or combine **local embeddings** with **Cohere Cloud Rerank**.
 
 ## Environment Variables
@@ -87,7 +87,7 @@ COHERE_LOCAL_EMBED_BASE=http://127.0.0.1:1234
 
 ### 6. Infinity or vLLM (Dedicated Embed + Rerank)
 
-Infinity serves `/embeddings` and `/rerank` (automatically handled by the HTTP 404 fallback from `/v1/rerank` to `/rerank`), and vLLM serves `/v1/chat/completions`, `/v1/embeddings`, and `/v1/rerank`:
+Infinity serves `/embeddings`, `/rerank`, and `/models` (all automatically handled by HTTP 404 fallbacks from `/v1/embeddings`, `/v1/rerank`, and `/v1/models`), and vLLM serves `/v1/chat/completions`, `/v1/embeddings`, and `/v1/rerank`:
 
 ```bash
 COHERE_LOCAL_RERANK_BASE=http://127.0.0.1:7997

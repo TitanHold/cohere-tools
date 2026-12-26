@@ -24,10 +24,10 @@ Clone this repository into your global Antigravity plugins directory (`~/.gemini
 Because this plugin declares the `COHERE_API_KEY` variable, Antigravity leaves it **disabled** until you configure the key:
 
 1. Open the **cohere-tools** plugin page in Antigravity (**Plugins** / **Customizations**).
-2. Enter your `COHERE_API_KEY`.
+2. Enter your `COHERE_API_KEY` — or enter the sentinel `local` if you only use local backends.
 3. Enable the plugin.
 
-For local model setup (open-weight `command-r7b` / `aya-expanse`, local embeddings, and `/v1/rerank` servers), see [docs/local-backends.md](docs/local-backends.md).
+For local model setup (open-weight `command-r7b` / `aya-expanse` / `north-mini-code-1.0` / `tiny-aya-*`, local embeddings, and `/v1/rerank` servers), see [docs/local-backends.md](docs/local-backends.md) and the full **[GitHub Wiki](https://github.com/TitanHold/cohere-tools/wiki)**.
 
 ## Included MCP Tools
 
@@ -49,7 +49,7 @@ For local model setup (open-weight `command-r7b` / `aya-expanse`, local embeddin
 | :--- | :--- | :--- |
 | `bm25` | **0** | Pure local BM25 ranking over indexed chunks. |
 | `bm25_rerank` *(default)* | **0 or 1** *(0 if local rerank)* | Local BM25 picks top `bm25_candidates` (default `40`), then runs 1 rerank call. If BM25 finds 0 lexical matches, returns immediately with 0 calls and a note suggesting `hybrid` or `semantic`. |
-| `hybrid` | Cached embeds + optional **1** rerank | Combines local BM25 with cached cosine scores via Reciprocal Rank Fusion (RRF, `k=60`). Supports mixing `embed_provider: "local"` with `rerank_provider: "cohere"`. |
+| `hybrid` | Cached embeds (+ uncached/query calls) + optional **1** rerank | Combines local BM25 with cached cosine scores via Reciprocal Rank Fusion (RRF, `k=60`). Supports mixing `embed_provider: "local"` with `rerank_provider: "cohere"`. |
 | `semantic` | Cached embeds + optional **1** rerank | Pure dense cosine similarity via cached vectors. Bounded by `max_embed_calls` (default `10`). |
 
 ## Local Cache, Corpora & Budget Guardrails
@@ -57,13 +57,14 @@ For local model setup (open-weight `command-r7b` / `aya-expanse`, local embeddin
 Persistent state is written atomically inside `${PLUGIN_DATA}` (or `--data-dir` / fallback `~/.gemini/antigravity/plugin-data/cohere-tools`):
 
 - `usage-ledger.json` — UTC monthly (`YYYY-MM`) cloud counters (`total_calls`, `endpoints`), separate `local_calls` counters, `cache_hits`, and `last_call_at`.
-- `embed-cache.json` — SHA-256 cache keyed by `model` + `input_type` + exact text (cloud) or `local\0` + `model` + `input_type` + exact text (local) so vector spaces never collide.
+- `embed-cache.json` — Compact SHA-256 cache keyed by `model\0input_type\0text` (cloud) or `local\0model\0input_type\0text` (local), plus `\0trunc=<mode>` when `truncate` is set, so vector spaces never collide. Bounded by `COHERE_EMBED_CACHE_MAX_ENTRIES` (default `25000`, `0` = unlimited).
 - `corpora/<corpus_name>.json` — Named local corpora with file metadata (`size`, `mtime_ms`, `sha256`), forward-slash relative `source` paths, and 1-based `start_line`/`end_line` chunks.
 
 Environment variables:
 
-- **Cloud:** `COHERE_API_KEY`, `COHERE_API_BASE` (default `https://api.cohere.com`), `COHERE_MONTHLY_CALL_CAP` (default `950`, soft warning at `800` or `80%`).
+- **Cloud:** `COHERE_API_KEY`, `COHERE_API_BASE` (default `https://api.cohere.com`), `COHERE_MONTHLY_CALL_CAP` (default `950`, `0` blocks all cloud calls; soft warning at `800` or `80%`).
 - **Routing:** `COHERE_DEFAULT_PROVIDER` (`cohere` | `local` | `auto`, default `cohere`).
+- **Security / Cache:** `COHERE_ALLOWED_ROOTS` (optional path-delimited allowlist for `cohere_corpus_index`), `COHERE_EMBED_CACHE_MAX_ENTRIES` (default `25000`).
 - **Local:** `COHERE_LOCAL_API_BASE`, `COHERE_LOCAL_CHAT_BASE`, `COHERE_LOCAL_EMBED_BASE`, `COHERE_LOCAL_RERANK_BASE`, `COHERE_LOCAL_API_KEY`, `COHERE_LOCAL_CHAT_MODEL` (`command-r7b`), `COHERE_LOCAL_EMBED_MODEL` (`bge-m3`), `COHERE_LOCAL_RERANK_MODEL` (`bge-reranker-v2-m3`).
 
 ## Development & Testing

@@ -6,14 +6,20 @@ import crypto from "node:crypto";
 import readline from "node:readline";
 
 const SERVER_NAME = "cohere-tools";
-const SERVER_VERSION = "1.2.0";
+const SERVER_VERSION = "1.2.1";
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 const DEFAULT_API_BASE = "https://api.cohere.com";
 const DEFAULT_MONTHLY_CAP = 950;
+const DEFAULT_EMBED_CACHE_MAX_ENTRIES = 25_000;
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_EMBED_BATCH_SIZE = 96;
 const RRF_K = 60;
 const VALID_PROVIDERS = new Set(["cohere", "local", "auto"]);
+const VALID_EMBED_INPUT_TYPES = new Set(["search_document", "search_query", "classification", "clustering"]);
+const VALID_TRUNCATE_MODES = new Set(["NONE", "START", "END"]);
+const KEY_SENTINELS = new Set(["", "${COHERE_API_KEY}", "none", "local", "disabled"]);
+const RENAME_RETRY_DELAYS_MS = [10, 20, 40, 80, 120];
 const DEFAULT_LOCAL_MODELS = {
   chat: "command-r7b",
   embed: "bge-m3",
@@ -25,6 +31,7 @@ const DEFAULT_CLOUD_MODELS = {
   rerank: "rerank-v3.5",
 };
 const CORPUS_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
 const DEFAULT_INDEX_EXTENSIONS = [
   ".md",
   ".mdx",
@@ -71,6 +78,42 @@ const DEFAULT_EXCLUDE_DIRS = [
   ".idea",
   ".vscode",
 ];
+const SECRET_FILENAME_PATTERNS = [
+  /^\.env$/i,
+  /^\.env\..+$/i,
+  /\.pem$/i,
+  /\.key$/i,
+  /^id_rsa/i,
+  /^id_ed25519/i,
+  /^credentials\.json$/i,
+  /^service-account.*\.json$/i,
+];
+const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+/gu;
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSyncMs(ms) {
+  Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
+}
+
+function createMutex() {
+  let chain = Promise.resolve();
+  return function runExclusive(fn) {
+    const next = chain.then(fn, fn);
+    chain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+}
+
+const ledgerMutex = createMutex();
+const cacheMutex = createMutex();
+const warnedCleartextBases = new Set();
+
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
 
 function parseDataDir(argv) {
   for (let i = 0; i < argv.length; i += 1) {
@@ -94,14 +137,50 @@ function parseDataDir(argv) {
   return path.join(os.homedir(), ".gemini", "antigravity", "plugin-data", SERVER_NAME);
 }
 
+function redactUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username || parsed.password) {
+      parsed.username = "***";
+      parsed.password = "***";
+    }
+    return parsed.toString().replace(/\/+$/, "");
+  } catch {
+    return String(rawUrl || "");
+  }
+}
+
+function isLoopbackHost(hostname) {
+  const h = String(hostname || "").toLowerCase();
+  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+}
+
 function getApiBase() {
-  const raw = (process.env.COHERE_API_BASE || DEFAULT_API_BASE).trim();
-  return raw.replace(/\/+$/, "");
+  const raw = (process.env.COHERE_API_BASE || DEFAULT_API_BASE).trim().replace(/\/+$/, "");
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`Invalid COHERE_API_BASE protocol '${parsed.protocol}'. Only http: and https: are supported.`);
+    }
+    if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname)) {
+      const redacted = redactUrl(raw);
+      if (!warnedCleartextBases.has(redacted)) {
+        warnedCleartextBases.add(redacted);
+        process.stderr.write(
+          `[cohere-tools] WARNING: COHERE_API_BASE (${redacted}) uses cleartext HTTP on a non-loopback host; COHERE_API_KEY may be exposed in transit.\n`,
+        );
+      }
+    }
+  } catch (err) {
+    if (err.message.startsWith("Invalid COHERE_API_BASE")) throw err;
+    throw new Error(`Invalid COHERE_API_BASE URL: ${redactUrl(raw)}`);
+  }
+  return raw;
 }
 
 function getApiKey() {
   const raw = (process.env.COHERE_API_KEY || "").trim();
-  if (!raw || raw === "${COHERE_API_KEY}") {
+  if (!raw || raw === "${COHERE_API_KEY}" || KEY_SENTINELS.has(raw.toLowerCase())) {
     return "";
   }
   return raw;
@@ -186,11 +265,85 @@ function ensureLocalBaseOrThrow(capability) {
 }
 
 function getMonthlyCap() {
-  const raw = Number.parseInt(process.env.COHERE_MONTHLY_CALL_CAP || "", 10);
-  if (Number.isFinite(raw) && raw > 0) {
-    return raw;
+  const raw = (process.env.COHERE_MONTHLY_CALL_CAP || "").trim();
+  if (!raw) {
+    return DEFAULT_MONTHLY_CAP;
   }
-  return DEFAULT_MONTHLY_CAP;
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(
+      `Invalid COHERE_MONTHLY_CALL_CAP='${raw}'. Expected a non-negative integer (use 0 to block all cloud calls).`,
+    );
+  }
+  return Number.parseInt(raw, 10);
+}
+
+function getEmbedCacheMaxEntries() {
+  const raw = (process.env.COHERE_EMBED_CACHE_MAX_ENTRIES || "").trim();
+  if (!raw) {
+    return DEFAULT_EMBED_CACHE_MAX_ENTRIES;
+  }
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(
+      `Invalid COHERE_EMBED_CACHE_MAX_ENTRIES='${raw}'. Expected a non-negative integer (0 = unlimited).`,
+    );
+  }
+  return Number.parseInt(raw, 10);
+}
+
+function parseMaxEmbedCalls(value, defaultVal) {
+  if (value === undefined) {
+    return defaultVal;
+  }
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(`Invalid 'max_embed_calls': ${value}. Expected a non-negative integer (0 blocks uncached embedding calls).`);
+  }
+  return value;
+}
+
+function getAllowedRoots() {
+  const raw = (process.env.COHERE_ALLOWED_ROOTS || "").trim();
+  if (!raw) {
+    return null;
+  }
+  const parts = raw
+    .split(path.delimiter)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    return null;
+  }
+  return parts.map((p) => {
+    const resolved = path.resolve(p);
+    try {
+      return fs.realpathSync(resolved);
+    } catch {
+      return resolved;
+    }
+  });
+}
+
+function isPathInsideRoot(targetPath, rootPath) {
+  const rel = path.relative(rootPath, targetPath);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function assertRootAllowed(rootDir) {
+  const allowedRoots = getAllowedRoots();
+  if (!allowedRoots) {
+    return;
+  }
+  let realTarget;
+  try {
+    realTarget = fs.realpathSync(rootDir);
+  } catch {
+    realTarget = rootDir;
+  }
+  const ok = allowedRoots.some((allowed) => isPathInsideRoot(realTarget, allowed));
+  if (!ok) {
+    throw new Error(
+      `Directory '${rootDir}' is outside COHERE_ALLOWED_ROOTS. Add it to COHERE_ALLOWED_ROOTS or index an allowed directory.`,
+    );
+  }
 }
 
 function getSoftWarningThreshold(cap) {
@@ -205,13 +358,64 @@ function currentMonthKey(date = new Date()) {
 
 const DATA_DIR = parseDataDir(process.argv.slice(2));
 const LEDGER_PATH = path.join(DATA_DIR, "usage-ledger.json");
+const LEDGER_LOCK_PATH = path.join(DATA_DIR, "usage-ledger.lock");
 const EMBED_CACHE_PATH = path.join(DATA_DIR, "embed-cache.json");
+const EMBED_CACHE_LOCK_PATH = path.join(DATA_DIR, "embed-cache.lock");
 const CORPORA_DIR = path.join(DATA_DIR, "corpora");
 
 let writeSeq = 0;
+let inFlightCloudCalls = 0;
+let embedCacheMemo = {
+  mtimeMs: -1,
+  size: -1,
+  data: null,
+};
 
-function ensureDataDir() {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+function ensureDirSecure(dirPath) {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+}
+
+function withFileLock(lockPath, fn, { timeoutMs = 5000, staleMs = 15_000 } = {}) {
+  ensureDirSecure(path.dirname(lockPath));
+  const deadline = Date.now() + timeoutMs;
+  let fd = null;
+  while (fd === null) {
+    try {
+      fd = fs.openSync(lockPath, "wx", 0o600);
+      fs.writeSync(fd, `${process.pid}:${Date.now()}\n`);
+    } catch (err) {
+      if (err?.code !== "EEXIST") {
+        throw err;
+      }
+      try {
+        const st = fs.statSync(lockPath);
+        if (Date.now() - st.mtimeMs > staleMs) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out acquiring lockfile ${lockPath} after ${timeoutMs}ms.`);
+      }
+      sleepSyncMs(15);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore close error
+    }
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // ignore unlink error
+    }
+  }
 }
 
 function readJsonFile(filePath, fallback) {
@@ -227,38 +431,51 @@ function readJsonFile(filePath, fallback) {
   }
 }
 
-function writeJsonAtomic(filePath, value) {
-  ensureDataDir();
+function writeJsonAtomic(filePath, value, { compact = false } = {}) {
+  ensureDirSecure(path.dirname(filePath));
   writeSeq += 1;
   const tmpPath = `${filePath}.${process.pid}.${writeSeq}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(value, null, 2), "utf8");
-  fs.renameSync(tmpPath, filePath);
+  const serialized = compact ? JSON.stringify(value) : JSON.stringify(value, null, 2);
+  fs.writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
+
+  let lastErr = null;
+  for (let attempt = 0; attempt <= RENAME_RETRY_DELAYS_MS.length; attempt += 1) {
+    try {
+      fs.renameSync(tmpPath, filePath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = err?.code;
+      if ((code === "EPERM" || code === "EACCES" || code === "EBUSY") && attempt < RENAME_RETRY_DELAYS_MS.length) {
+        sleepSyncMs(RENAME_RETRY_DELAYS_MS[attempt]);
+        continue;
+      }
+      break;
+    }
+  }
+  try {
+    fs.unlinkSync(tmpPath);
+  } catch {
+    // ignore cleanup error
+  }
+  throw lastErr;
 }
 
 function getMonthBucket(ledger, monthKey) {
-  if (!ledger[monthKey] || typeof ledger[monthKey] !== "object") {
+  if (!isPlainObject(ledger[monthKey])) {
     ledger[monthKey] = {
       total_calls: 0,
-      endpoints: {
-        rerank: 0,
-        embed: 0,
-        chat: 0,
-      },
-      local_calls: {
-        total: 0,
-        rerank: 0,
-        embed: 0,
-        chat: 0,
-      },
+      endpoints: { rerank: 0, embed: 0, chat: 0 },
+      local_calls: { total: 0, rerank: 0, embed: 0, chat: 0 },
       cache_hits: 0,
       last_call_at: null,
     };
   }
   const bucket = ledger[monthKey];
-  if (!bucket.endpoints || typeof bucket.endpoints !== "object") {
+  if (!isPlainObject(bucket.endpoints)) {
     bucket.endpoints = { rerank: 0, embed: 0, chat: 0 };
   }
-  if (!bucket.local_calls || typeof bucket.local_calls !== "object") {
+  if (!isPlainObject(bucket.local_calls)) {
     bucket.local_calls = { total: 0, rerank: 0, embed: 0, chat: 0 };
   }
   bucket.total_calls = Number(bucket.total_calls || 0);
@@ -275,42 +492,101 @@ function getMonthBucket(ledger, monthKey) {
 
 function loadLedger() {
   const data = readJsonFile(LEDGER_PATH, {});
-  return data && typeof data === "object" && !Array.isArray(data) ? data : {};
+  return isPlainObject(data) ? data : {};
 }
 
 function loadEmbedCache() {
-  const data = readJsonFile(EMBED_CACHE_PATH, {});
-  return data && typeof data === "object" && !Array.isArray(data) ? data : {};
+  try {
+    if (!fs.existsSync(EMBED_CACHE_PATH)) {
+      embedCacheMemo = { mtimeMs: -1, size: -1, data: {} };
+      return {};
+    }
+    const stat = fs.statSync(EMBED_CACHE_PATH);
+    if (embedCacheMemo.data && embedCacheMemo.mtimeMs === stat.mtimeMs && embedCacheMemo.size === stat.size) {
+      return embedCacheMemo.data;
+    }
+    const data = readJsonFile(EMBED_CACHE_PATH, {});
+    const clean = isPlainObject(data) ? data : {};
+    embedCacheMemo = { mtimeMs: stat.mtimeMs, size: stat.size, data: clean };
+    return clean;
+  } catch (err) {
+    process.stderr.write(`[cohere-tools] Failed to stat ${EMBED_CACHE_PATH}: ${err.message}\n`);
+    return {};
+  }
 }
 
-function cacheKey(model, inputType, text, provider = "cohere") {
-  const raw = provider === "local" ? `local\0${model}\0${inputType}\0${text}` : `${model}\0${inputType}\0${text}`;
+function saveEmbedCacheMerged(newEntries) {
+  const keysToAdd = Object.keys(newEntries);
+  if (keysToAdd.length === 0) {
+    return;
+  }
+  const maxEntries = getEmbedCacheMaxEntries();
+  withFileLock(EMBED_CACHE_LOCK_PATH, () => {
+    const fresh = readJsonFile(EMBED_CACHE_PATH, {});
+    const merged = isPlainObject(fresh) ? { ...fresh } : {};
+    for (const k of keysToAdd) {
+      if (Object.prototype.hasOwnProperty.call(merged, k)) {
+        delete merged[k];
+      }
+      merged[k] = newEntries[k];
+    }
+    if (maxEntries > 0) {
+      const allKeys = Object.keys(merged);
+      const excess = allKeys.length - maxEntries;
+      for (let i = 0; i < excess; i += 1) {
+        delete merged[allKeys[i]];
+      }
+    }
+    writeJsonAtomic(EMBED_CACHE_PATH, merged, { compact: true });
+    try {
+      const stat = fs.statSync(EMBED_CACHE_PATH);
+      embedCacheMemo = { mtimeMs: stat.mtimeMs, size: stat.size, data: merged };
+    } catch {
+      embedCacheMemo = { mtimeMs: -1, size: -1, data: merged };
+    }
+  });
+}
+
+function cacheKey(model, inputType, text, provider = "cohere", truncate = undefined) {
+  const base = provider === "local" ? `local\0${model}\0${inputType}\0${text}` : `${model}\0${inputType}\0${text}`;
+  const raw = truncate ? `${base}\0trunc=${truncate}` : base;
   return crypto.createHash("sha256").update(raw, "utf8").digest("hex");
 }
 
 function recordUsage({ endpoint = null, apiCalls = 0, cacheHits = 0, provider = "cohere" }) {
-  const ledger = loadLedger();
-  const monthKey = currentMonthKey();
-  const bucket = getMonthBucket(ledger, monthKey);
-  if (apiCalls > 0) {
-    if (provider === "local") {
-      bucket.local_calls.total += apiCalls;
-      if (endpoint && Object.prototype.hasOwnProperty.call(bucket.local_calls, endpoint)) {
-        bucket.local_calls[endpoint] += apiCalls;
+  return withFileLock(LEDGER_LOCK_PATH, () => {
+    const ledger = loadLedger();
+    const monthKey = currentMonthKey();
+    const bucket = getMonthBucket(ledger, monthKey);
+    if (apiCalls > 0) {
+      if (provider === "local") {
+        bucket.local_calls.total += apiCalls;
+        if (endpoint && Object.prototype.hasOwnProperty.call(bucket.local_calls, endpoint)) {
+          bucket.local_calls[endpoint] += apiCalls;
+        }
+      } else {
+        bucket.total_calls += apiCalls;
+        if (endpoint && Object.prototype.hasOwnProperty.call(bucket.endpoints, endpoint)) {
+          bucket.endpoints[endpoint] += apiCalls;
+        }
+        bucket.last_call_at = new Date().toISOString();
       }
-    } else {
-      bucket.total_calls += apiCalls;
-      if (endpoint && Object.prototype.hasOwnProperty.call(bucket.endpoints, endpoint)) {
-        bucket.endpoints[endpoint] += apiCalls;
-      }
-      bucket.last_call_at = new Date().toISOString();
     }
+    if (cacheHits > 0) {
+      bucket.cache_hits += cacheHits;
+    }
+    writeJsonAtomic(LEDGER_PATH, ledger);
+    return buildBudgetSummary(ledger);
+  });
+}
+
+function safeRecordUsage(args) {
+  try {
+    return recordUsage(args);
+  } catch (err) {
+    process.stderr.write(`[cohere-tools] Failed to persist usage ledger: ${err.message}\n`);
+    return buildBudgetSummary();
   }
-  if (cacheHits > 0) {
-    bucket.cache_hits += cacheHits;
-  }
-  writeJsonAtomic(LEDGER_PATH, ledger);
-  return buildBudgetSummary(ledger);
 }
 
 function getCacheStats() {
@@ -358,22 +634,37 @@ function ensureApiKeyOrThrow() {
   return apiKey;
 }
 
-function ensureCapAvailableOrThrow(callsNeeded, overrideCap) {
+function ensureCapAvailableOrThrow(callsNeeded, overrideCap, { includeInFlight = true } = {}) {
   const summary = buildBudgetSummary();
-  if (!overrideCap && summary.total_calls + callsNeeded > summary.monthly_cap) {
+  const reserved = includeInFlight ? inFlightCloudCalls : 0;
+  if (!overrideCap && summary.total_calls + reserved + callsNeeded > summary.monthly_cap) {
     throw new Error(
-      `Monthly Cohere call cap guard blocked this request (${summary.total_calls}/${summary.monthly_cap} calls used in ${summary.month_utc}, requested ${callsNeeded}). Pre-filter locally, rely on cached embeddings, raise COHERE_MONTHLY_CALL_CAP, or pass override_cap: true to bypass.`,
+      `Monthly Cohere call cap guard blocked this request (${summary.total_calls}/${summary.monthly_cap} calls used in ${summary.month_utc}, in_flight=${reserved}, requested=${callsNeeded}). Pre-filter locally, rely on cached embeddings, use provider: 'local', raise COHERE_MONTHLY_CALL_CAP, or pass override_cap: true to bypass.`,
     );
   }
   return summary;
 }
 
+function reserveCloudCalls(callsNeeded, overrideCap) {
+  ensureCapAvailableOrThrow(callsNeeded, overrideCap, { includeInFlight: true });
+  inFlightCloudCalls += callsNeeded;
+}
+
+function releaseCloudCalls(callsNeeded) {
+  inFlightCloudCalls = Math.max(0, inFlightCloudCalls - callsNeeded);
+}
+
+function isValidEmbeddingVector(vec) {
+  return Array.isArray(vec) && vec.length > 0 && vec.every((n) => typeof n === "number" && Number.isFinite(n));
+}
+
 async function coherePost(endpointPath, endpointTag, body, { overrideCap = false } = {}) {
   const apiKey = ensureApiKeyOrThrow();
-  ensureCapAvailableOrThrow(1, overrideCap);
+  reserveCloudCalls(1, overrideCap);
 
   const url = `${getApiBase()}${endpointPath}`;
   let response;
+  let rawText = "";
   try {
     response = await fetch(url, {
       method: "POST",
@@ -385,24 +676,28 @@ async function coherePost(endpointPath, endpointTag, body, { overrideCap = false
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
+    rawText = await response.text();
   } catch (err) {
+    releaseCloudCalls(1);
     if (err?.name === "TimeoutError" || err?.name === "AbortError") {
       throw new Error(`Cohere API request to ${endpointPath} timed out after ${REQUEST_TIMEOUT_MS / 1000}s.`);
     }
     throw new Error(`Network error calling Cohere API (${endpointPath}): ${err.message}`);
   }
 
-  const rawText = await response.text();
   let parsed = null;
+  let parseError = null;
   if (rawText) {
     try {
       parsed = JSON.parse(rawText);
-    } catch {
+    } catch (err) {
+      parseError = err;
       parsed = null;
     }
   }
 
   if (!response.ok) {
+    releaseCloudCalls(1);
     const apiMsg = parsed?.message || rawText.slice(0, 400) || response.statusText;
     if (response.status === 401 || response.status === 403) {
       throw new Error(
@@ -417,8 +712,19 @@ async function coherePost(endpointPath, endpointTag, body, { overrideCap = false
     throw new Error(`Cohere API error (HTTP ${response.status}) on ${endpointPath}: ${apiMsg}`);
   }
 
-  const budget = recordUsage({ endpoint: endpointTag, apiCalls: 1, provider: "cohere" });
-  return { data: parsed || {}, budget };
+  if (parseError || !isPlainObject(parsed)) {
+    releaseCloudCalls(1);
+    throw new Error(
+      `Cohere API returned HTTP ${response.status} with non-JSON or unexpected body on ${endpointPath}: ${rawText.slice(0, 200)}`,
+    );
+  }
+
+  try {
+    const budget = await ledgerMutex(() => safeRecordUsage({ endpoint: endpointTag, apiCalls: 1, provider: "cohere" }));
+    return { data: parsed, budget };
+  } finally {
+    releaseCloudCalls(1);
+  }
 }
 
 function buildLocalHeaders() {
@@ -431,7 +737,9 @@ function buildLocalHeaders() {
 }
 
 async function localFetchJson(url, { method = "POST", body = undefined, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  const safeUrl = redactUrl(url);
   let response;
+  let rawText = "";
   try {
     const opts = {
       method,
@@ -442,19 +750,21 @@ async function localFetchJson(url, { method = "POST", body = undefined, timeoutM
       opts.body = JSON.stringify(body);
     }
     response = await fetch(url, opts);
+    rawText = await response.text();
   } catch (err) {
     if (err?.name === "TimeoutError" || err?.name === "AbortError") {
-      throw new Error(`Local backend request to ${url} timed out after ${timeoutMs}ms.`);
+      throw new Error(`Local backend request to ${safeUrl} timed out after ${timeoutMs}ms.`);
     }
-    throw new Error(`Network error calling local backend (${url}): ${err.message}`);
+    throw new Error(`Network error calling local backend (${safeUrl}): ${err.message}`);
   }
 
-  const rawText = await response.text();
   let parsed = null;
+  let parseError = null;
   if (rawText) {
     try {
       parsed = JSON.parse(rawText);
-    } catch {
+    } catch (err) {
+      parseError = err;
       parsed = null;
     }
   }
@@ -464,6 +774,8 @@ async function localFetchJson(url, { method = "POST", body = undefined, timeoutM
     statusText: response.statusText,
     data: parsed,
     rawText,
+    parseError,
+    safeUrl,
   };
 }
 
@@ -478,33 +790,60 @@ async function localRerankPost({ model, query, documents, topN }) {
   }
   if (!resp.ok) {
     const msg = resp.data?.error?.message || resp.data?.message || resp.rawText.slice(0, 400) || resp.statusText;
-    throw new Error(`Local rerank error (HTTP ${resp.status}) on ${url}: ${msg}`);
+    throw new Error(`Local rerank error (HTTP ${resp.status}) on ${resp.safeUrl}: ${msg}`);
   }
-  const budget = recordUsage({ endpoint: "rerank", apiCalls: 1, provider: "local" });
-  return { data: resp.data || {}, budget };
+  if (resp.parseError || !isPlainObject(resp.data)) {
+    throw new Error(`Local rerank returned HTTP ${resp.status} with non-JSON body on ${resp.safeUrl}.`);
+  }
+  const budget = await ledgerMutex(() => safeRecordUsage({ endpoint: "rerank", apiCalls: 1, provider: "local" }));
+  return { data: resp.data, budget };
 }
 
 async function localEmbedPost({ model, texts }) {
   const base = ensureLocalBaseOrThrow("embed");
-  const url = buildLocalUrl(base, "/v1/embeddings");
-  const resp = await localFetchJson(url, {
-    method: "POST",
-    body: { model, input: texts },
-  });
+  const body = { model, input: texts };
+  let url = buildLocalUrl(base, "/v1/embeddings");
+  let resp = await localFetchJson(url, { method: "POST", body });
+  if (resp.status === 404) {
+    url = buildLocalRootUrl(base, "/embeddings");
+    resp = await localFetchJson(url, { method: "POST", body });
+  }
   if (!resp.ok) {
     const msg = resp.data?.error?.message || resp.data?.message || resp.rawText.slice(0, 400) || resp.statusText;
-    throw new Error(`Local embeddings error (HTTP ${resp.status}) on ${url}: ${msg}`);
+    throw new Error(`Local embeddings error (HTTP ${resp.status}) on ${resp.safeUrl}: ${msg}`);
   }
-  const items = Array.isArray(resp.data?.data) ? resp.data.data : null;
+  if (resp.parseError || !isPlainObject(resp.data)) {
+    throw new Error(`Local embeddings returned HTTP ${resp.status} with non-JSON body on ${resp.safeUrl}.`);
+  }
+  const items = Array.isArray(resp.data.data) ? resp.data.data : null;
   if (!items || items.length !== texts.length) {
     throw new Error(
-      `Unexpected local /v1/embeddings response shape: expected ${texts.length} entries in data[], got ${items ? items.length : typeof resp.data?.data}.`,
+      `Unexpected local embeddings response shape: expected ${texts.length} entries in data[], got ${items ? items.length : typeof resp.data.data}.`,
     );
   }
   const sorted = [...items].sort((a, b) => Number(a.index ?? 0) - Number(b.index ?? 0));
-  const vectors = sorted.map((item) => item.embedding);
-  const budget = recordUsage({ endpoint: "embed", apiCalls: 1, provider: "local" });
+  const vectors = sorted.map((item) => item?.embedding);
+  for (let i = 0; i < vectors.length; i += 1) {
+    if (!isValidEmbeddingVector(vectors[i])) {
+      throw new Error(`Invalid local embedding vector at index ${i}: expected a non-empty array of finite numbers.`);
+    }
+  }
+  const budget = await ledgerMutex(() => safeRecordUsage({ endpoint: "embed", apiCalls: 1, provider: "local" }));
   return { vectors, budget };
+}
+
+function formatGroundingDocText(doc) {
+  if (typeof doc.data === "string") {
+    return doc.data;
+  }
+  if (
+    isPlainObject(doc.data) &&
+    Object.keys(doc.data).length === 1 &&
+    typeof doc.data.text === "string"
+  ) {
+    return doc.data.text;
+  }
+  return JSON.stringify(doc.data);
 }
 
 async function localChatPost({ model, prompt, system, documents, temperature, maxTokens }) {
@@ -519,11 +858,12 @@ async function localChatPost({ model, prompt, system, documents, temperature, ma
     const formattedDocs = documents
       .map((doc, idx) => {
         const id = doc.id || `doc-${idx}`;
-        const body = typeof doc.data === "string" ? doc.data : JSON.stringify(doc.data);
-        return `[${id}] ${body}`;
+        return `[${id}] ${formatGroundingDocText(doc)}`;
       })
       .join("\n\n");
-    systemParts.push(`Use the following reference documents to ground your response and cite their IDs when relevant:\n\n${formattedDocs}`);
+    systemParts.push(
+      `Use the following reference documents to ground your response and cite their IDs when relevant:\n\n${formattedDocs}`,
+    );
   }
   if (systemParts.length > 0) {
     messages.push({ role: "system", content: systemParts.join("\n\n") });
@@ -541,9 +881,12 @@ async function localChatPost({ model, prompt, system, documents, temperature, ma
   });
   if (!resp.ok) {
     const msg = resp.data?.error?.message || resp.data?.message || resp.rawText.slice(0, 400) || resp.statusText;
-    throw new Error(`Local chat error (HTTP ${resp.status}) on ${url}: ${msg}`);
+    throw new Error(`Local chat error (HTTP ${resp.status}) on ${resp.safeUrl}: ${msg}`);
   }
-  const choice = Array.isArray(resp.data?.choices) ? resp.data.choices[0] : null;
+  if (resp.parseError || !isPlainObject(resp.data)) {
+    throw new Error(`Local chat returned HTTP ${resp.status} with non-JSON body on ${resp.safeUrl}.`);
+  }
+  const choice = Array.isArray(resp.data.choices) ? resp.data.choices[0] : null;
   const rawContent = choice?.message?.content;
   let text = "";
   if (typeof rawContent === "string") {
@@ -554,12 +897,12 @@ async function localChatPost({ model, prompt, system, documents, temperature, ma
       .map((part) => part.text)
       .join("");
   }
-  const budget = recordUsage({ endpoint: "chat", apiCalls: 1, provider: "local" });
+  const budget = await ledgerMutex(() => safeRecordUsage({ endpoint: "chat", apiCalls: 1, provider: "local" }));
   return {
     text,
     citations: [],
     finish_reason: choice?.finish_reason || null,
-    usage: resp.data?.usage || null,
+    usage: resp.data.usage || null,
     budget,
   };
 }
@@ -572,7 +915,7 @@ function normalizeDocuments(documents) {
     if (typeof doc === "string") {
       return { index: idx, text: doc, id: undefined, source: undefined };
     }
-    if (doc && typeof doc === "object" && typeof doc.text === "string") {
+    if (isPlainObject(doc) && typeof doc.text === "string") {
       return {
         index: idx,
         text: doc.text,
@@ -595,20 +938,31 @@ function normalizeChatDocuments(documents) {
     if (typeof doc === "string") {
       return { id: `doc-${idx}`, data: { text: doc } };
     }
-    if (doc && typeof doc === "object" && doc.data !== undefined) {
-      const normalized = { data: typeof doc.data === "string" ? { text: doc.data } : doc.data };
-      if (doc.id !== undefined) {
-        normalized.id = String(doc.id);
+    if (isPlainObject(doc) && doc.data !== undefined) {
+      if (typeof doc.data === "string") {
+        const normalized = { data: { text: doc.data } };
+        if (doc.id !== undefined) normalized.id = String(doc.id);
+        return normalized;
       }
-      return normalized;
+      if (isPlainObject(doc.data)) {
+        const normalized = { data: doc.data };
+        if (doc.id !== undefined) normalized.id = String(doc.id);
+        return normalized;
+      }
+      throw new Error(`Chat document 'data' at index ${idx} must be a string or a plain object.`);
     }
     throw new Error(`Chat document at index ${idx} must be a string or an object with a 'data' property.`);
   });
 }
 
 function cosineSimilarity(a, b) {
-  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length || a.length === 0) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length === 0 || b.length === 0) {
     return 0;
+  }
+  if (a.length !== b.length) {
+    throw new Error(
+      `Embedding dimension mismatch (${a.length} vs ${b.length}). Re-embed corpus and query with the same provider and model.`,
+    );
   }
   let dot = 0;
   let normA = 0;
@@ -616,6 +970,9 @@ function cosineSimilarity(a, b) {
   for (let i = 0; i < a.length; i += 1) {
     const x = Number(a[i]);
     const y = Number(b[i]);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return 0;
+    }
     dot += x * y;
     normA += x * x;
     normB += y * y;
@@ -623,7 +980,8 @@ function cosineSimilarity(a, b) {
   if (normA === 0 || normB === 0) {
     return 0;
   }
-  return dot / (Math.sqrt(normA) * Math.sqrt(normB));
+  const score = dot / (Math.sqrt(normA) * Math.sqrt(normB));
+  return Number.isFinite(score) ? score : 0;
 }
 
 function clampInt(value, defaultVal, minVal, maxVal) {
@@ -642,9 +1000,9 @@ function sha256Text(text) {
 }
 
 function validateCorpusName(name) {
-  if (typeof name !== "string" || !CORPUS_NAME_RE.test(name)) {
+  if (typeof name !== "string" || !CORPUS_NAME_RE.test(name) || WINDOWS_RESERVED_NAME_RE.test(name)) {
     throw new Error(
-      "Invalid 'corpus_name'. Use 1-64 characters matching /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/ (no slashes or path traversal).",
+      "Invalid 'corpus_name'. Use 1-64 characters matching /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/ (no slashes, path traversal, or Windows reserved device names).",
     );
   }
   return name;
@@ -671,10 +1029,12 @@ function listCorpusFiles() {
 function loadCorpus(name) {
   const filePath = corpusFilePath(name);
   if (!fs.existsSync(filePath)) {
-    throw new Error(`Corpus '${name}' not found. Run cohere_corpus_index first or check cohere_corpus_manage(action: "list").`);
+    throw new Error(
+      `Corpus '${name}' not found. Run cohere_corpus_index first or check cohere_corpus_manage(action: "list").`,
+    );
   }
   const corpus = readJsonFile(filePath, null);
-  if (!corpus || typeof corpus !== "object" || !Array.isArray(corpus.chunks)) {
+  if (!isPlainObject(corpus) || !Array.isArray(corpus.chunks)) {
     throw new Error(`Corpus '${name}' at ${filePath} is corrupted or unreadable.`);
   }
   return corpus;
@@ -694,14 +1054,25 @@ function isBinaryFile(filePath) {
     return false;
   } finally {
     if (fd !== undefined) {
-      fs.closeSync(fd);
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
     }
   }
+}
+
+function isSecretFilename(fileName) {
+  return SECRET_FILENAME_PATTERNS.some((re) => re.test(fileName));
 }
 
 function chunkTextByLines(source, rawText, chunkChars, chunkOverlapChars) {
   const normalized = rawText.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const lines = normalized.split("\n");
+  if (lines.length > 1 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
   const segments = [];
   const step = Math.max(1, chunkChars - chunkOverlapChars);
 
@@ -760,6 +1131,11 @@ function chunkTextByLines(source, rawText, chunkChars, chunkOverlapChars) {
         buf = [];
         bufLen = 0;
       }
+      // Trim oldest overlap lines so appending seg never exceeds chunkChars.
+      while (buf.length > 0 && bufLen + 1 + seg.text.length > chunkChars) {
+        const dropped = buf.shift();
+        bufLen -= dropped.text.length + (buf.length > 0 ? 1 : 0);
+      }
     }
     const nextAddLen = buf.length === 0 ? seg.text.length : seg.text.length + 1;
     buf.push(seg);
@@ -775,16 +1151,23 @@ function walkIndexFiles(rootDir, { extensionsSet, excludeSet, maxFiles, maxFileB
   let filesScanned = 0;
   let filesSkippedBinary = 0;
   let filesSkippedLarge = 0;
+  let filesSkippedUnreadable = 0;
+  let filesSkippedSecret = 0;
+  let maxFilesReached = false;
 
   function visit(currentDir) {
     if (files.length >= maxFiles) {
+      maxFilesReached = true;
       return;
     }
-    const entries = fs.readdirSync(currentDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    let entries;
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      filesSkippedUnreadable += 1;
+      return;
+    }
     for (const entry of entries) {
-      if (files.length >= maxFiles) {
-        return;
-      }
       if (entry.isSymbolicLink()) {
         continue;
       }
@@ -793,24 +1176,44 @@ function walkIndexFiles(rootDir, { extensionsSet, excludeSet, maxFiles, maxFileB
         if (excludeSet.has(entry.name.toLowerCase())) {
           continue;
         }
+        if (files.length >= maxFiles) {
+          maxFilesReached = true;
+          return;
+        }
         visit(fullPath);
       } else if (entry.isFile()) {
+        if (isSecretFilename(entry.name)) {
+          filesSkippedSecret += 1;
+          continue;
+        }
         const ext = path.extname(entry.name).toLowerCase();
         if (!extensionsSet.has(ext)) {
           continue;
+        }
+        if (files.length >= maxFiles) {
+          maxFilesReached = true;
+          return;
         }
         filesScanned += 1;
         let stat;
         try {
           stat = fs.statSync(fullPath);
         } catch {
+          filesSkippedUnreadable += 1;
           continue;
         }
         if (stat.size > maxFileBytes) {
           filesSkippedLarge += 1;
           continue;
         }
-        if (isBinaryFile(fullPath)) {
+        let binary;
+        try {
+          binary = isBinaryFile(fullPath);
+        } catch {
+          filesSkippedUnreadable += 1;
+          continue;
+        }
+        if (binary) {
           filesSkippedBinary += 1;
           continue;
         }
@@ -821,11 +1224,46 @@ function walkIndexFiles(rootDir, { extensionsSet, excludeSet, maxFiles, maxFileB
   }
 
   visit(rootDir);
-  return { files, filesScanned, filesSkippedBinary, filesSkippedLarge };
+  return {
+    files,
+    filesScanned,
+    filesSkippedBinary,
+    filesSkippedLarge,
+    filesSkippedUnreadable,
+    filesSkippedSecret,
+    maxFilesReached,
+  };
 }
 
 function tokenizeForBm25(text) {
-  return String(text || "").toLowerCase().match(/[a-z0-9_]+/g) || [];
+  const normalized = String(text || "").normalize("NFKC").toLowerCase();
+  const baseMatches = normalized.match(/[\p{L}\p{N}_]+/gu) || [];
+  const tokens = [];
+  for (const tok of baseMatches) {
+    if (CJK_RUN_RE.test(tok)) {
+      CJK_RUN_RE.lastIndex = 0;
+      let lastIndex = 0;
+      for (const m of tok.matchAll(CJK_RUN_RE)) {
+        if (m.index > lastIndex) {
+          tokens.push(tok.slice(lastIndex, m.index));
+        }
+        const run = Array.from(m[0]);
+        for (let i = 0; i < run.length; i += 1) {
+          tokens.push(run[i]);
+          if (i + 1 < run.length) {
+            tokens.push(`${run[i]}${run[i + 1]}`);
+          }
+        }
+        lastIndex = m.index + m[0].length;
+      }
+      if (lastIndex < tok.length) {
+        tokens.push(tok.slice(lastIndex));
+      }
+    } else {
+      tokens.push(tok);
+    }
+  }
+  return tokens;
 }
 
 function computeBm25Scores(chunks, query) {
@@ -892,6 +1330,23 @@ function computeRrfScores(bm25Indices, semIndices, k = RRF_K) {
   return fused;
 }
 
+function estimateUncachedEmbedBatches(requests) {
+  const cache = loadEmbedCache();
+  let totalBatches = 0;
+  for (const { model, inputType, texts, provider = "cohere", truncate = undefined } of requests) {
+    const missingKeys = new Set();
+    for (const text of texts) {
+      if (typeof text !== "string") continue;
+      const key = cacheKey(model, inputType, text, provider, truncate);
+      if (!isValidEmbeddingVector(cache[key])) {
+        missingKeys.add(key);
+      }
+    }
+    totalBatches += Math.ceil(missingKeys.size / MAX_EMBED_BATCH_SIZE);
+  }
+  return totalBatches;
+}
+
 async function embedWithCache({
   model,
   inputType,
@@ -927,8 +1382,8 @@ async function embedWithCache({
     if (typeof text !== "string") {
       throw new Error(`Text at index ${i} must be a string.`);
     }
-    const key = cacheKey(model, inputType, text, provider);
-    if (Array.isArray(cache[key])) {
+    const key = cacheKey(model, inputType, text, provider, truncate);
+    if (isValidEmbeddingVector(cache[key])) {
       vectors[i] = cache[key];
       cacheHits += 1;
     } else if (missingByKey.has(key)) {
@@ -943,58 +1398,67 @@ async function embedWithCache({
   let apiCalls = 0;
   let budget = buildBudgetSummary();
 
-  if (batchesNeeded > 0) {
-    if (maxEmbedCalls !== undefined && batchesNeeded > maxEmbedCalls) {
-      throw new Error(
-        `Embedding guard blocked this request: ${missingEntries.length} uncached texts require ${batchesNeeded} API call(s), exceeding max_embed_calls=${maxEmbedCalls}. Increase max_embed_calls, narrow the corpus/path_prefix, or use mode: 'bm25' / 'bm25_rerank'.`,
-      );
-    }
-    if (provider !== "local") {
-      ensureCapAvailableOrThrow(batchesNeeded, overrideCap);
-    }
-    for (let offset = 0; offset < missingEntries.length; offset += MAX_EMBED_BATCH_SIZE) {
-      const batch = missingEntries.slice(offset, offset + MAX_EMBED_BATCH_SIZE);
-      const batchTexts = batch.map(([, entry]) => entry.text);
-      let floatVectors;
-      if (provider === "local") {
-        const resp = await localEmbedPost({ model, texts: batchTexts });
-        apiCalls += 1;
-        budget = resp.budget;
-        floatVectors = resp.vectors;
-      } else {
-        const body = {
-          model,
-          input_type: inputType,
-          embedding_types: ["float"],
-          texts: batchTexts,
-        };
-        if (truncate) {
-          body.truncate = truncate;
-        }
-        const resp = await coherePost("/v2/embed", "embed", body, { overrideCap });
-        apiCalls += 1;
-        budget = resp.budget;
-        floatVectors = resp.data?.embeddings?.float;
-        if (!Array.isArray(floatVectors) || floatVectors.length !== batch.length) {
-          throw new Error(
-            `Unexpected /v2/embed response shape: expected ${batch.length} float vectors, got ${Array.isArray(floatVectors) ? floatVectors.length : typeof floatVectors}.`,
-          );
-        }
+  try {
+    if (batchesNeeded > 0) {
+      if (maxEmbedCalls !== undefined && batchesNeeded > maxEmbedCalls) {
+        throw new Error(
+          `Embedding guard blocked this request: ${missingEntries.length} uncached texts require ${batchesNeeded} API call(s), exceeding max_embed_calls=${maxEmbedCalls}. Increase max_embed_calls, narrow the corpus/path_prefix, or use mode: 'bm25' / 'bm25_rerank'.`,
+        );
       }
-      for (let j = 0; j < batch.length; j += 1) {
-        const [key, entry] = batch[j];
-        const vec = floatVectors[j];
-        cache[key] = vec;
-        for (const targetIdx of entry.indices) {
-          vectors[targetIdx] = vec;
+      if (provider !== "local") {
+        ensureCapAvailableOrThrow(batchesNeeded, overrideCap);
+      }
+      for (let offset = 0; offset < missingEntries.length; offset += MAX_EMBED_BATCH_SIZE) {
+        const batch = missingEntries.slice(offset, offset + MAX_EMBED_BATCH_SIZE);
+        const batchTexts = batch.map(([, entry]) => entry.text);
+        let floatVectors;
+        if (provider === "local") {
+          const resp = await localEmbedPost({ model, texts: batchTexts });
+          apiCalls += 1;
+          budget = resp.budget;
+          floatVectors = resp.vectors;
+        } else {
+          const body = {
+            model,
+            input_type: inputType,
+            embedding_types: ["float"],
+            texts: batchTexts,
+          };
+          if (truncate) {
+            body.truncate = truncate;
+          }
+          const resp = await coherePost("/v2/embed", "embed", body, { overrideCap });
+          apiCalls += 1;
+          budget = resp.budget;
+          floatVectors = resp.data?.embeddings?.float;
+          if (!Array.isArray(floatVectors) || floatVectors.length !== batch.length) {
+            throw new Error(
+              `Unexpected /v2/embed response shape: expected ${batch.length} float vectors, got ${Array.isArray(floatVectors) ? floatVectors.length : typeof floatVectors}.`,
+            );
+          }
+          for (let j = 0; j < floatVectors.length; j += 1) {
+            if (!isValidEmbeddingVector(floatVectors[j])) {
+              throw new Error(`Invalid /v2/embed vector at index ${j}: expected a non-empty array of finite numbers.`);
+            }
+          }
         }
+        const batchCacheUpdates = {};
+        for (let j = 0; j < batch.length; j += 1) {
+          const [key, entry] = batch[j];
+          const vec = floatVectors[j];
+          batchCacheUpdates[key] = vec;
+          for (const targetIdx of entry.indices) {
+            vectors[targetIdx] = vec;
+          }
+        }
+        // Checkpoint after each batch so mid-loop failures never discard already-billed vectors.
+        await cacheMutex(() => saveEmbedCacheMerged(batchCacheUpdates));
       }
     }
-    writeJsonAtomic(EMBED_CACHE_PATH, cache);
-  }
-
-  if (cacheHits > 0) {
-    budget = recordUsage({ cacheHits, provider });
+  } finally {
+    if (cacheHits > 0) {
+      budget = await ledgerMutex(() => safeRecordUsage({ cacheHits, provider }));
+    }
   }
 
   return {
@@ -1029,7 +1493,10 @@ async function handleRerank(args) {
       budget: buildBudgetSummary(),
     };
   }
-  const topN = Number.isInteger(args.top_n) && args.top_n > 0 ? Math.min(args.top_n, docs.length) : Math.min(8, docs.length);
+  if (args.top_n !== undefined && (!Number.isInteger(args.top_n) || args.top_n <= 0)) {
+    throw new Error(`Invalid 'top_n': ${args.top_n}. Expected a positive integer.`);
+  }
+  const topN = args.top_n !== undefined ? Math.min(args.top_n, docs.length) : Math.min(8, docs.length);
   const overrideCap = Boolean(args.override_cap);
   const docTexts = docs.map((d) => d.text);
 
@@ -1050,19 +1517,37 @@ async function handleRerank(args) {
     ({ data, budget } = await coherePost("/v2/rerank", "rerank", body, { overrideCap }));
   }
 
-  const results = Array.isArray(data.results)
-    ? data.results.map((item) => {
-        const src = docs[item.index] || { index: item.index, text: item.document?.text ?? "" };
-        const mapped = {
-          index: item.index,
-          relevance_score: item.relevance_score,
-          text: src.text,
-        };
-        if (src.id !== undefined) mapped.id = src.id;
-        if (src.source !== undefined) mapped.source = src.source;
-        return mapped;
-      })
-    : [];
+  if (!Array.isArray(data.results)) {
+    throw new Error(`Unexpected rerank response shape from ${provider}: expected 'results' array.`);
+  }
+
+  const seenIndices = new Set();
+  const validated = [];
+  for (const item of data.results) {
+    if (!item || typeof item !== "object") continue;
+    if (!Number.isInteger(item.index) || item.index < 0 || item.index >= docs.length) {
+      throw new Error(
+        `Invalid rerank result index '${item.index}' from ${provider} (expected integer in 0..${docs.length - 1}).`,
+      );
+    }
+    if (seenIndices.has(item.index)) continue;
+    seenIndices.add(item.index);
+    const score = Number(item.relevance_score);
+    if (!Number.isFinite(score)) {
+      throw new Error(`Invalid rerank relevance_score '${item.relevance_score}' from ${provider} at index ${item.index}.`);
+    }
+    const src = docs[item.index];
+    const mapped = {
+      index: item.index,
+      relevance_score: score,
+      text: src.text,
+    };
+    if (src.id !== undefined) mapped.id = src.id;
+    if (src.source !== undefined) mapped.source = src.source;
+    validated.push(mapped);
+  }
+
+  const results = validated.sort((a, b) => b.relevance_score - a.relevance_score).slice(0, topN);
 
   return {
     provider,
@@ -1079,10 +1564,22 @@ async function handleEmbed(args) {
     typeof args.model === "string" && args.model.trim()
       ? args.model.trim()
       : getDefaultModel("embed", provider);
-  const inputType = typeof args.input_type === "string" && args.input_type.trim() ? args.input_type.trim() : "search_document";
+  const inputType = args.input_type === undefined ? "search_document" : String(args.input_type).trim();
+  if (!VALID_EMBED_INPUT_TYPES.has(inputType)) {
+    throw new Error(
+      `Invalid 'input_type': ${args.input_type}. Expected one of ${Array.from(VALID_EMBED_INPUT_TYPES).join(", ")}.`,
+    );
+  }
+  let truncate;
+  if (args.truncate !== undefined) {
+    truncate = String(args.truncate).trim().toUpperCase();
+    if (!VALID_TRUNCATE_MODES.has(truncate)) {
+      throw new Error(`Invalid 'truncate': ${args.truncate}. Expected one of NONE, START, END.`);
+    }
+  }
   const includeVectors = args.include_vectors !== false;
+  const maxEmbedCalls = parseMaxEmbedCalls(args.max_embed_calls, undefined);
   const overrideCap = Boolean(args.override_cap);
-  const truncate = typeof args.truncate === "string" && args.truncate.trim() ? args.truncate.trim() : undefined;
 
   const result = await embedWithCache({
     provider,
@@ -1090,6 +1587,7 @@ async function handleEmbed(args) {
     inputType,
     texts: args.texts,
     truncate,
+    maxEmbedCalls,
     overrideCap,
   });
 
@@ -1114,16 +1612,18 @@ async function handleEmbedSearch(args) {
   if (typeof query !== "string" || !query.trim()) {
     throw new Error("'query' must be a non-empty string.");
   }
+  const doRerank = Boolean(args.rerank);
   const embedProvider = resolveProvider(args.embed_provider ?? args.provider, "embed");
-  const rerankProvider = resolveProvider(args.rerank_provider ?? args.provider, "rerank");
+  const rerankProvider = doRerank ? resolveProvider(args.rerank_provider ?? args.provider, "rerank") : null;
   const embedModel =
     typeof args.embed_model === "string" && args.embed_model.trim()
       ? args.embed_model.trim()
       : getDefaultModel("embed", embedProvider);
-  const rerankModel =
-    typeof args.rerank_model === "string" && args.rerank_model.trim()
+  const rerankModel = doRerank
+    ? typeof args.rerank_model === "string" && args.rerank_model.trim()
       ? args.rerank_model.trim()
-      : getDefaultModel("rerank", rerankProvider);
+      : getDefaultModel("rerank", rerankProvider)
+    : null;
 
   const docs = normalizeDocuments(args.documents);
   if (docs.length === 0) {
@@ -1131,6 +1631,7 @@ async function handleEmbedSearch(args) {
       embed_provider: embedProvider,
       embed_model: embedModel,
       rerank_provider: null,
+      rerank_model: null,
       reranked: false,
       cache_hits: 0,
       api_calls: 0,
@@ -1139,14 +1640,31 @@ async function handleEmbedSearch(args) {
     };
   }
   const topK = Number.isInteger(args.top_k) && args.top_k > 0 ? Math.min(args.top_k, docs.length) : Math.min(10, docs.length);
-  const doRerank = Boolean(args.rerank);
+  const maxEmbedCalls = parseMaxEmbedCalls(args.max_embed_calls, undefined);
   const overrideCap = Boolean(args.override_cap);
+
+  // Upfront multi-step budget & max_embed_calls pre-check before any HTTP request.
+  const docTexts = docs.map((d) => d.text);
+  const totalEmbedBatches = estimateUncachedEmbedBatches([
+    { provider: embedProvider, model: embedModel, inputType: "search_document", texts: docTexts },
+    { provider: embedProvider, model: embedModel, inputType: "search_query", texts: [query] },
+  ]);
+  if (maxEmbedCalls !== undefined && totalEmbedBatches > maxEmbedCalls) {
+    throw new Error(
+      `Embedding guard blocked this request: docs + query require ${totalEmbedBatches} uncached API call(s), exceeding max_embed_calls=${maxEmbedCalls}.`,
+    );
+  }
+  const totalCloudCallsNeeded =
+    (embedProvider === "cohere" ? totalEmbedBatches : 0) + (doRerank && rerankProvider === "cohere" ? 1 : 0);
+  if (totalCloudCallsNeeded > 0) {
+    ensureCapAvailableOrThrow(totalCloudCallsNeeded, overrideCap);
+  }
 
   const docEmbed = await embedWithCache({
     provider: embedProvider,
     model: embedModel,
     inputType: "search_document",
-    texts: docs.map((d) => d.text),
+    texts: docTexts,
     overrideCap,
   });
   const queryEmbed = await embedWithCache({
@@ -1201,9 +1719,9 @@ async function handleEmbedSearch(args) {
     finalResults = rr.results.map((item) => {
       const orig = scored[item.index];
       const merged = {
-        index: orig ? orig.index : item.index,
+        index: orig.index,
         relevance_score: item.relevance_score,
-        cosine_score: orig ? orig.cosine_score : undefined,
+        cosine_score: orig.cosine_score,
         text: item.text,
       };
       if (item.id !== undefined) merged.id = item.id;
@@ -1235,8 +1753,14 @@ async function handleChat(args) {
     typeof args.model === "string" && args.model.trim()
       ? args.model.trim()
       : getDefaultModel("chat", provider);
-  const temperature = typeof args.temperature === "number" ? args.temperature : 0.2;
-  const maxTokens = Number.isInteger(args.max_tokens) && args.max_tokens > 0 ? args.max_tokens : 1024;
+  if (args.temperature !== undefined && (typeof args.temperature !== "number" || !Number.isFinite(args.temperature) || args.temperature < 0)) {
+    throw new Error(`Invalid 'temperature': ${args.temperature}. Expected a finite non-negative number.`);
+  }
+  const temperature = args.temperature !== undefined ? args.temperature : 0.2;
+  if (args.max_tokens !== undefined && (!Number.isInteger(args.max_tokens) || args.max_tokens <= 0)) {
+    throw new Error(`Invalid 'max_tokens': ${args.max_tokens}. Expected a positive integer.`);
+  }
+  const maxTokens = args.max_tokens !== undefined ? args.max_tokens : 1024;
   const overrideCap = Boolean(args.override_cap);
   const chatDocs = normalizeChatDocuments(args.documents);
 
@@ -1299,18 +1823,27 @@ async function handleCorpusIndex(args) {
   if (!fs.existsSync(rootDir) || !fs.statSync(rootDir).isDirectory()) {
     throw new Error(`Directory not found or not a directory: ${rootDir}`);
   }
+  assertRootAllowed(rootDir);
 
   const extList =
     Array.isArray(args.extensions) && args.extensions.length > 0
-      ? args.extensions.map((e) => {
-          const s = String(e).trim().toLowerCase();
-          return s.startsWith(".") ? s : `.${s}`;
-        })
+      ? args.extensions
+          .map((e) => String(e).trim().toLowerCase())
+          .filter(Boolean)
+          .map((s) => (s.startsWith(".") ? s : `.${s}`))
       : DEFAULT_INDEX_EXTENSIONS;
-  const excludeList =
-    Array.isArray(args.exclude_dirs) && args.exclude_dirs.length > 0
-      ? args.exclude_dirs.map((d) => String(d).trim().toLowerCase()).filter(Boolean)
-      : DEFAULT_EXCLUDE_DIRS.map((d) => d.toLowerCase());
+  if (extList.length === 0) {
+    throw new Error("'extensions' contained no valid extension entries.");
+  }
+
+  // Merge custom exclude_dirs with defaults so .git / node_modules remain protected.
+  const mergedExcludes = new Set(DEFAULT_EXCLUDE_DIRS.map((d) => d.toLowerCase()));
+  if (Array.isArray(args.exclude_dirs)) {
+    for (const d of args.exclude_dirs) {
+      const clean = String(d).trim().toLowerCase();
+      if (clean) mergedExcludes.add(clean);
+    }
+  }
 
   const chunkChars = clampInt(args.chunk_chars, 1600, 200, 8000);
   const maxOverlap = Math.floor(chunkChars / 2);
@@ -1318,19 +1851,20 @@ async function handleCorpusIndex(args) {
   const maxFiles = clampInt(args.max_files, 500, 1, 5000);
   const maxFileBytes = clampInt(args.max_file_bytes, 524_288, 1024, 10_485_760);
   const shouldEmbed = Boolean(args.embed);
-  const embedProvider = resolveProvider(args.embed_provider ?? args.provider, "embed");
-  const embedModel =
-    typeof args.embed_model === "string" && args.embed_model.trim()
+  const embedProvider = shouldEmbed ? resolveProvider(args.embed_provider ?? args.provider, "embed") : null;
+  const embedModel = shouldEmbed
+    ? typeof args.embed_model === "string" && args.embed_model.trim()
       ? args.embed_model.trim()
-      : getDefaultModel("embed", embedProvider);
-  const maxEmbedCalls =
-    Number.isInteger(args.max_embed_calls) && args.max_embed_calls >= 0 ? args.max_embed_calls : 25;
+      : getDefaultModel("embed", embedProvider)
+    : null;
+  const maxEmbedCalls = parseMaxEmbedCalls(args.max_embed_calls, 25);
   const overrideCap = Boolean(args.override_cap);
 
   const filePath = corpusFilePath(corpusName);
   const existing = fs.existsSync(filePath) ? readJsonFile(filePath, null) : null;
   const canReuseChunks =
-    existing &&
+    isPlainObject(existing) &&
+    existing.root_dir === rootDir &&
     existing.chunk_chars === chunkChars &&
     existing.chunk_overlap_chars === chunkOverlapChars &&
     Array.isArray(existing.files) &&
@@ -1342,6 +1876,8 @@ async function handleCorpusIndex(args) {
     for (const meta of existing.files) {
       if (meta && typeof meta.source === "string") {
         prevFilesBySource.set(meta.source, meta);
+        // Ensure zero-chunk empty files still hit reuse cleanly.
+        prevChunksBySource.set(meta.source, []);
       }
     }
     for (const chunk of existing.chunks) {
@@ -1356,7 +1892,7 @@ async function handleCorpusIndex(args) {
 
   const walkResult = walkIndexFiles(rootDir, {
     extensionsSet: new Set(extList),
-    excludeSet: new Set(excludeList),
+    excludeSet: mergedExcludes,
     maxFiles,
     maxFileBytes,
   });
@@ -1365,6 +1901,7 @@ async function handleCorpusIndex(args) {
   const allChunks = [];
   let filesReused = 0;
   let filesNewlyIndexed = 0;
+  let filesSkippedUnreadable = walkResult.filesSkippedUnreadable;
 
   for (const fileInfo of walkResult.files) {
     const prev = prevFilesBySource.get(fileInfo.relSource);
@@ -1378,7 +1915,13 @@ async function handleCorpusIndex(args) {
       continue;
     }
 
-    const content = fs.readFileSync(fileInfo.fullPath, "utf8");
+    let content;
+    try {
+      content = fs.readFileSync(fileInfo.fullPath, "utf8");
+    } catch {
+      filesSkippedUnreadable += 1;
+      continue;
+    }
     const fileSha = sha256Text(content);
     if (prev && prevChunks && prev.sha256 === fileSha) {
       filesReused += 1;
@@ -1405,26 +1948,22 @@ async function handleCorpusIndex(args) {
   }
 
   const indexedAt = new Date().toISOString();
+  const prevEmbeddedMatches = Boolean(canReuseChunks && existing.embedded && filesNewlyIndexed === 0);
   const corpusRecord = {
     corpus_name: corpusName,
     root_dir: rootDir,
     indexed_at: indexedAt,
     chunk_chars: chunkChars,
     chunk_overlap_chars: chunkOverlapChars,
-    embedded: Boolean(
-      canReuseChunks &&
-        existing.embedded &&
-        existing.embed_model === embedModel &&
-        (existing.embed_provider || "cohere") === embedProvider &&
-        filesNewlyIndexed === 0,
-    ),
-    embed_provider: shouldEmbed ? embedProvider : existing?.embed_provider || null,
-    embed_model: shouldEmbed ? embedModel : existing?.embed_model || null,
+    // Keep prior embed metadata intact until embedWithCache succeeds.
+    embedded: prevEmbeddedMatches,
+    embed_provider: prevEmbeddedMatches ? existing.embed_provider || "cohere" : existing?.embed_provider || null,
+    embed_model: prevEmbeddedMatches ? existing.embed_model || null : existing?.embed_model || null,
     files: indexedFiles,
     chunks: allChunks,
   };
 
-  fs.mkdirSync(CORPORA_DIR, { recursive: true });
+  ensureDirSecure(CORPORA_DIR);
   writeJsonAtomic(filePath, corpusRecord);
 
   let cacheHits = 0;
@@ -1458,6 +1997,9 @@ async function handleCorpusIndex(args) {
     files_reused: filesReused,
     files_skipped_binary: walkResult.filesSkippedBinary,
     files_skipped_large: walkResult.filesSkippedLarge,
+    files_skipped_unreadable: filesSkippedUnreadable,
+    files_skipped_secret: walkResult.filesSkippedSecret,
+    max_files_reached: walkResult.maxFilesReached,
     total_chunks: allChunks.length,
     embedded: corpusRecord.embedded,
     embed_provider: corpusRecord.embed_provider,
@@ -1482,27 +2024,16 @@ async function handleCorpusSearch(args) {
   const corpus = loadCorpus(corpusName);
   const topN = clampInt(args.top_n, 8, 1, 100);
   const bm25Candidates = clampInt(args.bm25_candidates, 40, 1, 100);
+  const candidatePoolSize = Math.max(topN, bm25Candidates);
   const doRerank = args.rerank !== undefined ? Boolean(args.rerank) : mode === "bm25_rerank";
-  const embedProvider = resolveProvider(args.embed_provider ?? args.provider, "embed");
-  const rerankProvider = resolveProvider(args.rerank_provider ?? args.provider, "rerank");
-  const rerankModel =
-    typeof args.rerank_model === "string" && args.rerank_model.trim()
-      ? args.rerank_model.trim()
-      : getDefaultModel("rerank", rerankProvider);
-  const corpusEmbedProvider = corpus.embed_provider || "cohere";
-  const embedModel =
-    typeof args.embed_model === "string" && args.embed_model.trim()
-      ? args.embed_model.trim()
-      : corpus.embed_model && corpusEmbedProvider === embedProvider
-        ? corpus.embed_model
-        : getDefaultModel("embed", embedProvider);
-  const maxEmbedCalls =
-    Number.isInteger(args.max_embed_calls) && args.max_embed_calls >= 0 ? args.max_embed_calls : 10;
+  const maxEmbedCalls = parseMaxEmbedCalls(args.max_embed_calls, 10);
   const overrideCap = Boolean(args.override_cap);
 
   let chunks = corpus.chunks;
   if (typeof args.path_prefix === "string" && args.path_prefix.trim()) {
-    const normPrefix = toForwardSlashes(args.path_prefix.trim().replace(/\\/g, "/")).replace(/^\.\//, "");
+    const normPrefix = toForwardSlashes(args.path_prefix.trim().replace(/\\/g, "/"))
+      .replace(/^\.\//, "")
+      .replace(/^\/+/, "");
     chunks = chunks.filter((c) => c.source.startsWith(normPrefix));
   }
 
@@ -1545,7 +2076,7 @@ async function handleCorpusSearch(args) {
       };
     }
 
-    if (mode === "bm25" || !doRerank) {
+    if (!doRerank) {
       const top = ranked.slice(0, topN).map((item, i) => ({
         rank: i + 1,
         source: item.chunk.source,
@@ -1567,7 +2098,13 @@ async function handleCorpusSearch(args) {
       };
     }
 
-    const candidates = ranked.slice(0, bm25Candidates);
+    const rerankProvider = resolveProvider(args.rerank_provider ?? args.provider, "rerank");
+    const rerankModel =
+      typeof args.rerank_model === "string" && args.rerank_model.trim()
+        ? args.rerank_model.trim()
+        : getDefaultModel("rerank", rerankProvider);
+
+    const candidates = ranked.slice(0, candidatePoolSize);
     const rr = await handleRerank({
       provider: rerankProvider,
       model: rerankModel,
@@ -1581,6 +2118,9 @@ async function handleCorpusSearch(args) {
 
     const results = rr.results.map((item, i) => {
       const orig = candidates[item.index];
+      if (!orig) {
+        throw new Error(`Internal error: rerank index ${item.index} outside candidate pool.`);
+      }
       return {
         rank: i + 1,
         source: orig.chunk.source,
@@ -1608,22 +2148,51 @@ async function handleCorpusSearch(args) {
   }
 
   // mode is "hybrid" or "semantic"
+  const embedProvider = resolveProvider(args.embed_provider ?? args.provider, "embed");
+  const rerankProvider = doRerank ? resolveProvider(args.rerank_provider ?? args.provider, "rerank") : null;
+  const rerankModel = doRerank
+    ? typeof args.rerank_model === "string" && args.rerank_model.trim()
+      ? args.rerank_model.trim()
+      : getDefaultModel("rerank", rerankProvider)
+    : null;
+  const corpusEmbedProvider = corpus.embed_provider || "cohere";
+  const embedModel =
+    typeof args.embed_model === "string" && args.embed_model.trim()
+      ? args.embed_model.trim()
+      : corpus.embed_model && corpusEmbedProvider === embedProvider
+        ? corpus.embed_model
+        : getDefaultModel("embed", embedProvider);
+
+  // Upfront combined pre-check for docs + query (+ cloud rerank if enabled).
+  const chunkTexts = chunks.map((c) => c.text);
+  const totalEmbedBatches = estimateUncachedEmbedBatches([
+    { provider: embedProvider, model: embedModel, inputType: "search_document", texts: chunkTexts },
+    { provider: embedProvider, model: embedModel, inputType: "search_query", texts: [query] },
+  ]);
+  if (totalEmbedBatches > maxEmbedCalls) {
+    throw new Error(
+      `Embedding guard blocked this request: docs + query require ${totalEmbedBatches} uncached API call(s), exceeding max_embed_calls=${maxEmbedCalls}. Increase max_embed_calls, narrow path_prefix, pre-embed locally, or use mode: 'bm25' / 'bm25_rerank'.`,
+    );
+  }
+  const totalCloudCallsNeeded =
+    (embedProvider === "cohere" ? totalEmbedBatches : 0) + (doRerank && rerankProvider === "cohere" ? 1 : 0);
+  if (totalCloudCallsNeeded > 0) {
+    ensureCapAvailableOrThrow(totalCloudCallsNeeded, overrideCap);
+  }
+
   const docEmbed = await embedWithCache({
     provider: embedProvider,
     model: embedModel,
     inputType: "search_document",
-    texts: chunks.map((c) => c.text),
+    texts: chunkTexts,
     overrideCap,
-    maxEmbedCalls,
   });
-  const remainingEmbedCalls = Math.max(0, maxEmbedCalls - docEmbed.api_calls);
   const queryEmbed = await embedWithCache({
     provider: embedProvider,
     model: embedModel,
     inputType: "search_query",
     texts: [query],
     overrideCap,
-    maxEmbedCalls: remainingEmbedCalls,
   });
 
   totalCacheHits = docEmbed.cache_hits + queryEmbed.cache_hits;
@@ -1635,7 +2204,7 @@ async function handleCorpusSearch(args) {
   const semIndices = chunks
     .map((_, idx) => idx)
     .sort((a, b) => cosineScores[b] - cosineScores[a])
-    .slice(0, bm25Candidates);
+    .slice(0, candidatePoolSize);
 
   let pool;
   if (mode === "semantic") {
@@ -1650,7 +2219,7 @@ async function handleCorpusSearch(args) {
       .map((_, idx) => idx)
       .filter((idx) => bm25Scores[idx] > 0)
       .sort((a, b) => bm25Scores[b] - bm25Scores[a])
-      .slice(0, bm25Candidates);
+      .slice(0, candidatePoolSize);
     const rrfMap = computeRrfScores(bm25Indices, semIndices);
     pool = Array.from(rrfMap.entries())
       .map(([idx, rrf]) => ({
@@ -1664,7 +2233,7 @@ async function handleCorpusSearch(args) {
   }
 
   if (doRerank && pool.length > 0) {
-    const rerankPool = pool.slice(0, Math.min(bm25Candidates, pool.length));
+    const rerankPool = pool.slice(0, Math.min(candidatePoolSize, pool.length));
     const rr = await handleRerank({
       provider: rerankProvider,
       model: rerankModel,
@@ -1678,6 +2247,9 @@ async function handleCorpusSearch(args) {
 
     const results = rr.results.map((item, i) => {
       const orig = rerankPool[item.index];
+      if (!orig) {
+        throw new Error(`Internal error: rerank index ${item.index} outside candidate pool.`);
+      }
       const out = {
         rank: i + 1,
         source: orig.chunk.source,
@@ -1762,6 +2334,7 @@ function handleCorpusManage(args) {
         file_count: Array.isArray(data.files) ? data.files.length : 0,
         total_chunks: Array.isArray(data.chunks) ? data.chunks.length : 0,
         embedded: Boolean(data.embedded),
+        embed_provider: data.embed_provider || null,
         embed_model: data.embed_model || null,
         size_bytes: sizeBytes,
       };
@@ -1791,13 +2364,14 @@ function handleCorpusManage(args) {
       samplePaths.push(fileMeta.source);
     }
   }
-  const embedProvider = corpus.embed_provider || "cohere";
-  const embedModel = corpus.embed_model || getDefaultModel("embed", embedProvider);
+  const hasStoredEmbed = Boolean(corpus.embed_model);
+  const lookupProvider = corpus.embed_provider || "cohere";
+  const lookupModel = corpus.embed_model || getDefaultModel("embed", lookupProvider);
   const cache = loadEmbedCache();
   let cachedChunks = 0;
   for (const ch of corpus.chunks) {
-    const key = cacheKey(embedModel, "search_document", ch.text, embedProvider);
-    if (Array.isArray(cache[key])) {
+    const key = cacheKey(lookupModel, "search_document", ch.text, lookupProvider);
+    if (isValidEmbeddingVector(cache[key])) {
       cachedChunks += 1;
     }
   }
@@ -1816,8 +2390,8 @@ function handleCorpusManage(args) {
     file_count: Array.isArray(corpus.files) ? corpus.files.length : 0,
     total_chunks: corpus.chunks.length,
     embedded: Boolean(corpus.embedded),
-    embed_provider: embedProvider,
-    embed_model: embedModel,
+    embed_provider: hasStoredEmbed ? lookupProvider : null,
+    embed_model: hasStoredEmbed ? lookupModel : null,
     cached_chunks: cachedChunks,
     size_bytes: sizeBytes,
     extension_counts: extCounts,
@@ -1826,20 +2400,23 @@ function handleCorpusManage(args) {
 }
 
 function summarizeLocalBackends() {
+  const chatBase = getLocalBase("chat");
+  const embedBase = getLocalBase("embed");
+  const rerankBase = getLocalBase("rerank");
   return {
     chat: {
-      configured: Boolean(getLocalBase("chat")),
-      base_url: getLocalBase("chat") || null,
+      configured: Boolean(chatBase),
+      base_url: chatBase ? redactUrl(chatBase) : null,
       default_model: getLocalDefaultModel("chat"),
     },
     embed: {
-      configured: Boolean(getLocalBase("embed")),
-      base_url: getLocalBase("embed") || null,
+      configured: Boolean(embedBase),
+      base_url: embedBase ? redactUrl(embedBase) : null,
       default_model: getLocalDefaultModel("embed"),
     },
     rerank: {
-      configured: Boolean(getLocalBase("rerank")),
-      base_url: getLocalBase("rerank") || null,
+      configured: Boolean(rerankBase),
+      base_url: rerankBase ? redactUrl(rerankBase) : null,
       default_model: getLocalDefaultModel("rerank"),
     },
     api_key_configured: Boolean(getLocalApiKey()),
@@ -1848,20 +2425,26 @@ function summarizeLocalBackends() {
 
 async function probeLocalEndpoint(baseUrl, timeoutMs) {
   const modelsUrl = buildLocalUrl(baseUrl, "/v1/models");
+  let usedEndpoint = modelsUrl;
   try {
     let resp = await localFetchJson(modelsUrl, { method: "GET", timeoutMs });
-    let usedEndpoint = modelsUrl;
     if (resp.status === 404) {
       const ollamaUrl = buildLocalRootUrl(baseUrl, "/api/tags");
-      resp = await localFetchJson(ollamaUrl, { method: "GET", timeoutMs });
       usedEndpoint = ollamaUrl;
+      resp = await localFetchJson(ollamaUrl, { method: "GET", timeoutMs });
+    }
+    if (resp.status === 404) {
+      const rootModelsUrl = buildLocalRootUrl(baseUrl, "/models");
+      usedEndpoint = rootModelsUrl;
+      resp = await localFetchJson(rootModelsUrl, { method: "GET", timeoutMs });
     }
     if (!resp.ok) {
       return {
         reachable: false,
         status: resp.status,
-        endpoint: usedEndpoint,
+        endpoint: redactUrl(usedEndpoint),
         models: [],
+        truncated_count: 0,
         error: resp.data?.error?.message || resp.data?.message || resp.statusText,
       };
     }
@@ -1877,7 +2460,7 @@ async function probeLocalEndpoint(baseUrl, timeoutMs) {
     return {
       reachable: true,
       status: resp.status,
-      endpoint: usedEndpoint,
+      endpoint: redactUrl(usedEndpoint),
       models: rawModels.slice(0, maxListed),
       truncated_count: Math.max(0, rawModels.length - maxListed),
     };
@@ -1885,8 +2468,9 @@ async function probeLocalEndpoint(baseUrl, timeoutMs) {
     return {
       reachable: false,
       status: null,
-      endpoint: modelsUrl,
+      endpoint: redactUrl(usedEndpoint),
       models: [],
+      truncated_count: 0,
       error: err.message || String(err),
     };
   }
@@ -1901,11 +2485,11 @@ async function handleBackendsStatus(args) {
 
   if (doProbe) {
     const uniqueBases = Array.from(
-      new Set([local.chat.base_url, local.embed.base_url, local.rerank.base_url].filter(Boolean)),
+      new Set([getLocalBase("chat"), getLocalBase("embed"), getLocalBase("rerank")].filter(Boolean)),
     );
     await Promise.all(
-      uniqueBases.map(async (baseUrl) => {
-        probes[baseUrl] = await probeLocalEndpoint(baseUrl, timeoutMs);
+      uniqueBases.map(async (rawBase) => {
+        probes[redactUrl(rawBase)] = await probeLocalEndpoint(rawBase, timeoutMs);
       }),
     );
   }
@@ -1913,7 +2497,7 @@ async function handleBackendsStatus(args) {
   return {
     default_provider: getDefaultProvider(),
     cloud: {
-      api_base: getApiBase(),
+      api_base: redactUrl(getApiBase()),
       api_key_configured: Boolean(getApiKey()),
       remaining_calls: budget.remaining_calls,
       monthly_cap: budget.monthly_cap,
@@ -1939,7 +2523,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "cohere_budget_status",
     description:
-      "Check current UTC month Cohere trial API call usage, remaining monthly cap, soft-warning state, endpoint breakdown, embedding cache stats, and whether COHERE_API_KEY is configured. Makes 0 API calls.",
+      "Check current UTC month Cohere trial API call usage, separate local_calls counts, remaining monthly cap, soft-warning state, endpoint breakdown, embedding cache stats, corpora count, and whether COHERE_API_KEY is configured. Makes 0 API calls.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -1949,7 +2533,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "cohere_backends_status",
     description:
-      "Inspect Cohere Cloud and local OpenAI/rerank backend configuration (Ollama, llama-swap/llama-server, GPUStack, LocalAI, LM Studio, Infinity, vLLM) and optionally probe /v1/models (falling back to Ollama /api/tags). Makes 0 cloud API calls.",
+      "Inspect Cohere Cloud and local OpenAI/rerank backend configuration (Ollama, llama-swap/llama-server, GPUStack, LocalAI, LM Studio, Infinity, vLLM) and optionally probe /v1/models (falling back to Ollama /api/tags then root /models). Makes 0 cloud API calls.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1981,11 +2565,12 @@ const TOOL_DEFINITIONS = [
                   source: { type: "string" },
                 },
                 required: ["text"],
+                additionalProperties: false,
               },
             ],
           },
         },
-        top_n: { type: "integer", description: "Maximum number of top results to return (default 8)." },
+        top_n: { type: "integer", description: "Maximum number of top results to return (default 8, must be >= 1)." },
         provider: {
           type: "string",
           enum: ["cohere", "local", "auto"],
@@ -1996,12 +2581,13 @@ const TOOL_DEFINITIONS = [
         override_cap: { type: "boolean", description: "Bypass the cloud monthly call cap guard if true (default false)." },
       },
       required: ["query", "documents"],
+      additionalProperties: false,
     },
   },
   {
     name: "cohere_embed",
     description:
-      "Generate float embeddings via Cohere v2 /v2/embed (default embed-v4.0) or local /v1/embeddings (default bge-m3) with provider-namespaced SHA-256 disk caching and batching up to 96 uncached texts per call.",
+      "Generate float embeddings via Cohere v2 /v2/embed (default embed-v4.0) or local /v1/embeddings (/embeddings fallback, default bge-m3) with provider-namespaced SHA-256 disk caching and batching up to 96 uncached texts per call.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2030,9 +2616,14 @@ const TOOL_DEFINITIONS = [
           type: "boolean",
           description: "Set false to return cache/dimension summary without large float arrays (default true).",
         },
+        max_embed_calls: {
+          type: "integer",
+          description: "Optional guard limiting uncached embed batch API calls (0 blocks uncached calls).",
+        },
         override_cap: { type: "boolean", description: "Bypass the cloud monthly call cap guard if true (default false)." },
       },
       required: ["texts"],
+      additionalProperties: false,
     },
   },
   {
@@ -2057,6 +2648,7 @@ const TOOL_DEFINITIONS = [
                   source: { type: "string" },
                 },
                 required: ["text"],
+                additionalProperties: false,
               },
             ],
           },
@@ -2079,17 +2671,19 @@ const TOOL_DEFINITIONS = [
         },
         embed_model: { type: "string", description: "Embed model ID override." },
         rerank: { type: "boolean", description: "If true, rerank the top_k candidates (default false)." },
-        rerank_top_n: { type: "integer", description: "Number of results to return after reranking (default 5)." },
+        rerank_top_n: { type: "integer", description: "Number of results to return after reranking (default min(5, top_k, docs.length))." },
         rerank_model: { type: "string", description: "Rerank model ID override." },
+        max_embed_calls: { type: "integer", description: "Optional guard limiting total uncached embed batch calls." },
         override_cap: { type: "boolean", description: "Bypass the cloud monthly call cap guard if true (default false)." },
       },
       required: ["query", "documents"],
+      additionalProperties: false,
     },
   },
   {
     name: "cohere_chat",
     description:
-      "Single-shot chat via Cohere v2 /v2/chat (default command-a-03-2025) or a local OpenAI-compatible /v1/chat/completions backend (default command-r7b / aya-expanse). Supports grounding documents.",
+      "Single-shot chat via Cohere v2 /v2/chat (default command-a-03-2025) or a local OpenAI-compatible /v1/chat/completions backend (default command-r7b). Supports grounding documents.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2097,7 +2691,7 @@ const TOOL_DEFINITIONS = [
         system: { type: "string", description: "Optional system prompt." },
         documents: {
           type: "array",
-          description: "Optional grounding documents (strings or { id?, data } objects).",
+          description: "Optional grounding documents (strings or { id?, data } objects where data is a string or plain object).",
           items: {
             anyOf: [
               { type: "string" },
@@ -2105,9 +2699,10 @@ const TOOL_DEFINITIONS = [
                 type: "object",
                 properties: {
                   id: {},
-                  data: {},
+                  data: { anyOf: [{ type: "string" }, { type: "object" }] },
                 },
                 required: ["data"],
+                additionalProperties: false,
               },
             ],
           },
@@ -2118,11 +2713,12 @@ const TOOL_DEFINITIONS = [
           description: "Backend provider (defaults to COHERE_DEFAULT_PROVIDER).",
         },
         model: { type: "string", description: "Model ID (default 'command-a-03-2025' cloud or COHERE_LOCAL_CHAT_MODEL local)." },
-        temperature: { type: "number", description: "Sampling temperature (default 0.2)." },
-        max_tokens: { type: "integer", description: "Maximum output tokens (default 1024)." },
+        temperature: { type: "number", description: "Sampling temperature (default 0.2, must be >= 0)." },
+        max_tokens: { type: "integer", description: "Maximum output tokens (default 1024, must be >= 1)." },
         override_cap: { type: "boolean", description: "Bypass the cloud monthly call cap guard if true (default false)." },
       },
       required: ["prompt"],
+      additionalProperties: false,
     },
   },
   {
@@ -2134,9 +2730,9 @@ const TOOL_DEFINITIONS = [
       properties: {
         corpus_name: {
           type: "string",
-          description: "Unique corpus identifier (alphanumeric plus '.', '_', '-', max 64 chars).",
+          description: "Unique corpus identifier (alphanumeric plus '.', '_', '-', max 64 chars, no reserved Windows device names).",
         },
-        root_dir: { type: "string", description: "Absolute or relative local directory path to index." },
+        root_dir: { type: "string", description: "Absolute local directory path to index (recommend absolute path; checked against COHERE_ALLOWED_ROOTS if set)." },
         extensions: {
           type: "array",
           items: { type: "string" },
@@ -2145,15 +2741,15 @@ const TOOL_DEFINITIONS = [
         exclude_dirs: {
           type: "array",
           items: { type: "string" },
-          description: "Optional directory names to skip (defaults skip .git, node_modules, dist, build, target, etc.).",
+          description: "Additional directory names to skip (merged with default exclusions: .git, node_modules, dist, build, target, etc.).",
         },
-        chunk_chars: { type: "integer", description: "Target max characters per chunk (default 1600, range 200-8000)." },
+        chunk_chars: { type: "integer", description: "Maximum characters per chunk (default 1600, range 200-8000)." },
         chunk_overlap_chars: {
           type: "integer",
-          description: "Overlap characters between consecutive chunks (default 200, max half of chunk_chars).",
+          description: "Overlap characters between consecutive chunks (default 200, range 0 to chunk_chars/2).",
         },
         max_files: { type: "integer", description: "Maximum matched files to index (default 500, range 1-5000)." },
-        max_file_bytes: { type: "integer", description: "Skip files larger than this byte size (default 524288)." },
+        max_file_bytes: { type: "integer", description: "Skip files larger than this byte size (default 524288, range 1024-10485760)." },
         embed: { type: "boolean", description: "If true, embed chunks into the local SHA-256 cache (default false = 0 API calls)." },
         provider: {
           type: "string",
@@ -2168,17 +2764,18 @@ const TOOL_DEFINITIONS = [
         embed_model: { type: "string", description: "Embed model ID override when embed=true." },
         max_embed_calls: {
           type: "integer",
-          description: "Guard limiting uncached embed batch API calls for this run (default 25).",
+          description: "Guard limiting uncached embed batch API calls for this run (default 25, >= 0).",
         },
         override_cap: { type: "boolean", description: "Bypass the cloud monthly call cap guard if true (default false)." },
       },
       required: ["corpus_name", "root_dir"],
+      additionalProperties: false,
     },
   },
   {
     name: "cohere_corpus_search",
     description:
-      "Search a saved local corpus using 'bm25' (0 calls), 'bm25_rerank' (default), 'hybrid' (BM25 + cached Embed + RRF, optional rerank), or 'semantic' (cached Embed, optional rerank). Supports mixing local embeddings with Cohere Cloud reranking.",
+      "Search a saved local corpus using 'bm25' (0 calls unless rerank=true), 'bm25_rerank' (default), 'hybrid' (BM25 + cached Embed + RRF, optional rerank), or 'semantic' (cached Embed, optional rerank). Supports Unicode/CJK BM25 and mixing local embeddings with Cohere Cloud reranking.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2189,8 +2786,8 @@ const TOOL_DEFINITIONS = [
           enum: ["bm25_rerank", "bm25", "hybrid", "semantic"],
           description: "Retrieval mode (default 'bm25_rerank').",
         },
-        top_n: { type: "integer", description: "Number of final results to return (default 8)." },
-        bm25_candidates: { type: "integer", description: "Candidate pool size from BM25/semantic search (default 40, max 100)." },
+        top_n: { type: "integer", description: "Number of final results to return (default 8, range 1-100)." },
+        bm25_candidates: { type: "integer", description: "Minimum candidate pool size from BM25/semantic search (default 40, range 1-100; expanded to top_n if top_n is larger)." },
         rerank: {
           type: "boolean",
           description: "Whether to rerank candidates (default true for bm25_rerank, false otherwise).",
@@ -2212,11 +2809,12 @@ const TOOL_DEFINITIONS = [
         },
         rerank_model: { type: "string", description: "Rerank model ID override." },
         embed_model: { type: "string", description: "Embed model ID override." },
-        max_embed_calls: { type: "integer", description: "Guard limiting uncached embed batch API calls (default 10)." },
+        max_embed_calls: { type: "integer", description: "Guard limiting combined uncached embed batch API calls (default 10, >= 0)." },
         path_prefix: { type: "string", description: "Optional forward-slash relative path prefix filter." },
         override_cap: { type: "boolean", description: "Bypass the cloud monthly call cap guard if true (default false)." },
       },
       required: ["corpus_name", "query"],
+      additionalProperties: false,
     },
   },
   {
@@ -2237,20 +2835,27 @@ const TOOL_DEFINITIONS = [
         },
       },
       required: ["action"],
+      additionalProperties: false,
     },
   },
 ];
+
+const KNOWN_TOOL_NAMES = new Set(TOOL_DEFINITIONS.map((t) => t.name));
 
 function sendMessage(msg) {
   process.stdout.write(`${JSON.stringify(msg)}\n`);
 }
 
-function sendResult(id, result) {
-  sendMessage({ jsonrpc: "2.0", id, result });
+function makeResult(id, result) {
+  return { jsonrpc: "2.0", id, result };
 }
 
-function sendError(id, code, message) {
-  sendMessage({ jsonrpc: "2.0", id, error: { code, message } });
+function makeError(id, code, message) {
+  return { jsonrpc: "2.0", id, error: { code, message } };
+}
+
+function sanitizeResponseId(id) {
+  return typeof id === "string" || typeof id === "number" || id === null ? id : null;
 }
 
 async function handleToolCall(name, args) {
@@ -2258,32 +2863,30 @@ async function handleToolCall(name, args) {
     case "cohere_budget_status":
       return handleBudgetStatus();
     case "cohere_backends_status":
-      return handleBackendsStatus(args || {});
+      return handleBackendsStatus(args);
     case "cohere_rerank":
-      return handleRerank(args || {});
+      return handleRerank(args);
     case "cohere_embed":
-      return handleEmbed(args || {});
+      return handleEmbed(args);
     case "cohere_embed_search":
-      return handleEmbedSearch(args || {});
+      return handleEmbedSearch(args);
     case "cohere_chat":
-      return handleChat(args || {});
+      return handleChat(args);
     case "cohere_corpus_index":
-      return handleCorpusIndex(args || {});
+      return handleCorpusIndex(args);
     case "cohere_corpus_search":
-      return handleCorpusSearch(args || {});
+      return handleCorpusSearch(args);
     case "cohere_corpus_manage":
-      return handleCorpusManage(args || {});
+      return handleCorpusManage(args);
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
 }
 
-async function dispatchRequest(msg) {
-  if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
-    if (msg && Object.prototype.hasOwnProperty.call(msg, "id")) {
-      sendError(msg.id ?? null, -32600, "Invalid Request");
-    }
-    return;
+async function processSingleRequest(msg) {
+  if (!isPlainObject(msg) || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+    const id = isPlainObject(msg) && Object.prototype.hasOwnProperty.call(msg, "id") ? sanitizeResponseId(msg.id) : null;
+    return makeError(id, -32600, "Invalid Request");
   }
 
   const hasId = Object.prototype.hasOwnProperty.call(msg, "id") && msg.id !== undefined;
@@ -2291,17 +2894,16 @@ async function dispatchRequest(msg) {
 
   if (!hasId) {
     // Notifications (including notifications/initialized) require no response.
-    return;
+    return null;
   }
 
+  const safeId = sanitizeResponseId(id);
   try {
     switch (method) {
       case "initialize": {
-        const protocolVersion =
-          typeof params?.protocolVersion === "string" && params.protocolVersion
-            ? params.protocolVersion
-            : DEFAULT_PROTOCOL_VERSION;
-        sendResult(id, {
+        const requested = typeof params?.protocolVersion === "string" ? params.protocolVersion : "";
+        const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requested) ? requested : DEFAULT_PROTOCOL_VERSION;
+        return makeResult(safeId, {
           protocolVersion,
           capabilities: { tools: {} },
           serverInfo: {
@@ -2309,52 +2911,79 @@ async function dispatchRequest(msg) {
             version: SERVER_VERSION,
           },
         });
-        return;
       }
       case "ping": {
-        sendResult(id, {});
-        return;
+        return makeResult(safeId, {});
       }
       case "tools/list": {
-        sendResult(id, { tools: TOOL_DEFINITIONS });
-        return;
+        return makeResult(safeId, { tools: TOOL_DEFINITIONS });
       }
       case "tools/call": {
         const toolName = params?.name;
-        const toolArgs = params?.arguments || {};
         if (typeof toolName !== "string" || !toolName) {
-          sendError(id, -32602, "Invalid params: missing tool name");
-          return;
+          return makeError(safeId, -32602, "Invalid params: missing tool name");
         }
+        if (!KNOWN_TOOL_NAMES.has(toolName)) {
+          return makeError(safeId, -32602, `Invalid params: unknown tool '${toolName}'`);
+        }
+        if (params?.arguments !== undefined && !isPlainObject(params.arguments)) {
+          return makeError(safeId, -32602, "Invalid params: 'arguments' must be a JSON object");
+        }
+        const toolArgs = params?.arguments || {};
         try {
           const output = await handleToolCall(toolName, toolArgs);
-          sendResult(id, {
+          return makeResult(safeId, {
             content: [{ type: "text", text: JSON.stringify(output, null, 2) }],
           });
         } catch (toolErr) {
-          sendResult(id, {
+          return makeResult(safeId, {
             isError: true,
             content: [{ type: "text", text: toolErr.message || String(toolErr) }],
           });
         }
-        return;
       }
       default: {
-        sendError(id, -32601, `Method not found: ${method}`);
-        return;
+        return makeError(safeId, -32601, `Method not found: ${method}`);
       }
     }
   } catch (err) {
-    sendError(id, -32603, err.message || String(err));
+    return makeError(safeId, -32603, err.message || String(err));
   }
 }
 
+async function dispatchPayload(parsed) {
+  if (Array.isArray(parsed)) {
+    if (parsed.length === 0) {
+      sendMessage(makeError(null, -32600, "Invalid Request"));
+      return;
+    }
+    const responses = (await Promise.all(parsed.map((item) => processSingleRequest(item)))).filter(Boolean);
+    if (responses.length > 0) {
+      sendMessage(responses);
+    }
+    return;
+  }
+  const response = await processSingleRequest(parsed);
+  if (response !== null) {
+    sendMessage(response);
+  }
+}
+
+process.stdout.on("error", (err) => {
+  if (err?.code === "EPIPE") {
+    process.exit(0);
+  }
+});
+process.stdin.on("error", () => {});
+
 let inFlight = 0;
 let stdinClosed = false;
+let exiting = false;
 
 function maybeExit() {
-  if (stdinClosed && inFlight === 0) {
-    process.exit(0);
+  if (stdinClosed && inFlight === 0 && !exiting) {
+    exiting = true;
+    process.stdout.write("", () => process.exit(0));
   }
 }
 
@@ -2372,11 +3001,11 @@ rl.on("line", (line) => {
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    sendError(null, -32700, "Parse error");
+    sendMessage(makeError(null, -32700, "Parse error"));
     return;
   }
   inFlight += 1;
-  dispatchRequest(parsed)
+  dispatchPayload(parsed)
     .catch((err) => {
       process.stderr.write(`[cohere-tools] Unhandled dispatch error: ${err.message}\n`);
     })

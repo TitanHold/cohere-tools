@@ -33,7 +33,7 @@ The `cohere-tools_cohere` MCP server wraps Cohere v2 REST endpoints (`rerank`, `
 1. Call `cohere_corpus_index` with `embed: false` (default = **0 API calls**) to build or incrementally update a named corpus with line-aware chunks and automatic exclusion of `.git`, `node_modules`, build dirs, and binary files.
 2. Query with:
    - `cohere_corpus_search(mode: "bm25")` (**0 calls**) for lexical discovery or testing `path_prefix`.
-   - `cohere_corpus_search(mode: "bm25_rerank")` (**1 call**, default) to pick the top 40 BM25 chunks locally and rerank them to the top 5–10 snippets with `source:start_line-end_line`.
+   - `cohere_corpus_search(mode: "bm25_rerank")` (**0–1 cloud calls**, default; `0` on zero BM25 hits or local rerank) to pick the top 40 BM25 chunks locally and rerank them to the top 8 (`top_n` default) snippets with `source:start_line-end_line`.
    - `cohere_corpus_search(mode: "hybrid")` (BM25 + cached embeddings + RRF) when lexical queries miss relevant concepts. Combine `embed_provider: "local"` with `rerank: true, rerank_provider: "cohere"` for strong recall at only 1 cloud call.
 3. Use `cohere_corpus_manage` (`list`, `info`, `delete`) to inspect cached chunk counts before embedding (0 calls).
 
