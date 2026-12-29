@@ -904,6 +904,7 @@ async function localFetchJson(url, { method = "POST", body = undefined, timeoutM
   try {
     const opts = {
       method,
+      redirect: "manual",
       headers: buildLocalHeaders(),
       signal: AbortSignal.timeout(effectiveTimeoutMs),
     };
@@ -911,10 +912,16 @@ async function localFetchJson(url, { method = "POST", body = undefined, timeoutM
       opts.body = JSON.stringify(body);
     }
     response = await fetch(url, opts);
+    if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+      throw new Error(`Local backend error (unexpected redirect HTTP ${response.status || 300}) on ${safeUrl}.`);
+    }
     rawText = await response.text();
   } catch (err) {
     if (err?.name === "TimeoutError" || err?.name === "AbortError") {
       throw new Error(`Local backend request to ${safeUrl} timed out after ${effectiveTimeoutMs}ms.`);
+    }
+    if (String(err?.message || "").startsWith("Local backend error (unexpected redirect")) {
+      throw err;
     }
     throw new Error(`Network error calling local backend (${safeUrl}): ${redactSecrets(err.message)}`);
   }
@@ -3456,7 +3463,7 @@ async function processSingleRequest(msg) {
         } catch (toolErr) {
           return makeResult(safeId, {
             isError: true,
-            content: [{ type: "text", text: toolErr.message || String(toolErr) }],
+            content: [{ type: "text", text: redactSecrets(toolErr.message || String(toolErr)) }],
           });
         }
       }

@@ -1835,6 +1835,68 @@ async function run() {
     assert.equal(corruptFiles.length, 1, "Corrupt usage-ledger.json must be backed up before overwrite");
     await secClient.close();
 
+    // 11e. Local backend HTTP 3xx redirect must be blocked without forwarding Authorization header
+    let redirectTargetHit = false;
+    const redirectTarget = http.createServer((_req, res) => {
+      redirectTargetHit = true;
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { content: "redirected" } }] }));
+    });
+    await new Promise((resolve) => redirectTarget.listen(0, "127.0.0.1", resolve));
+    const redirectTargetUrl = `http://127.0.0.1:${redirectTarget.address().port}/v1/chat/completions`;
+    const redirectClient = createMcpClient({
+      dataDir: path.join(tempRoot, "redirect-check"),
+      env: {
+        COHERE_LOCAL_API_BASE: mockLocal.url,
+        COHERE_LOCAL_API_KEY: "local-secret-redirect-test",
+        COHERE_DEFAULT_PROVIDER: "local",
+      },
+    });
+    try {
+      await redirectClient.request("initialize", { protocolVersion: "2025-03-26" });
+      redirectClient.notify("notifications/initialized");
+      mockLocal.setBehavior({
+        overrideOnce: (_req, res) => {
+          res.statusCode = 302;
+          res.setHeader("Location", redirectTargetUrl);
+          res.end();
+        },
+      });
+      const redirRes = await redirectClient.callTool("cohere_chat", { prompt: "hello" });
+      assert.equal(redirRes.isError, true, "Local HTTP 302 redirect must be rejected");
+      assert.match(redirRes.content[0].text, /unexpected redirect/i);
+      assert.equal(redirectTargetHit, false, "Redirect target must never receive redirected local request");
+    } finally {
+      await redirectClient.close();
+      await new Promise((resolve) => redirectTarget.close(resolve));
+    }
+
+    // 11f. Documentation & wiki mirror relative link integrity + BOM check
+    const docsRoot = path.resolve(path.dirname(SERVER_SCRIPT), "..");
+    const mdFiles = [
+      path.join(docsRoot, "README.md"),
+      path.join(docsRoot, "docs", "local-backends.md"),
+      ...fs.readdirSync(path.join(docsRoot, "docs", "wiki"))
+        .filter((f) => f.endsWith(".md"))
+        .map((f) => path.join(docsRoot, "docs", "wiki", f)),
+    ];
+    for (const mdFile of mdFiles) {
+      const rawBytes = fs.readFileSync(mdFile);
+      assert.equal(
+        rawBytes[0] === 0xef && rawBytes[1] === 0xbb && rawBytes[2] === 0xbf,
+        false,
+        `UTF-8 BOM detected in ${mdFile}`,
+      );
+      const text = rawBytes.toString("utf8").replace(/```[\s\S]*?```/g, "");
+      for (const m of text.matchAll(/(?<!!)\[[^\]]+\]\(([^)]+)\)/g)) {
+        const target = m[1].trim().split(/\s+/)[0].replace(/^<|>$/g, "").split("#")[0];
+        if (!target || /^(https?:|mailto:)/i.test(target)) continue;
+        const resolved = path.resolve(path.dirname(mdFile), target);
+        assert.equal(fs.existsSync(resolved), true, `Broken relative link '${target}' in ${mdFile}`);
+      }
+    }
+
     console.log("ALL v1.3.0 HARDENED SMOKE TESTS PASSED");
     console.log(
       JSON.stringify(
