@@ -1686,6 +1686,155 @@ async function run() {
     assert.equal(noKeyErr.isError, true);
     await noKeyClient.close();
 
+    // 11. Wave 2 hardening regression tests
+    // 11a. Invalid local base protocol rejected
+    const badProtoClient = createMcpClient({
+      dataDir: path.join(tempRoot, "badproto"),
+      env: { COHERE_LOCAL_API_BASE: "file:///etc/passwd" },
+    });
+    await badProtoClient.request("initialize", { protocolVersion: "2025-03-26" });
+    badProtoClient.notify("notifications/initialized");
+    const badProtoErr = await badProtoClient.callTool("cohere_backends_status", { probe: false });
+    assert.equal(badProtoErr.isError, true);
+    assert.match(badProtoErr.content[0].text, /Invalid COHERE_LOCAL_API_BASE protocol/i);
+    await badProtoClient.close();
+
+    // 11b. API key & Bearer token redaction, 302 redirect blocking, param validation, non-JSON 200 probe
+    const hardenClient = createMcpClient({
+      dataDir: path.join(tempRoot, "harden"),
+      env: {
+        COHERE_API_BASE: mock.url,
+        COHERE_API_KEY: "super-secret-trial-key",
+        COHERE_LOCAL_API_BASE: mockLocal.url,
+        COHERE_LOCAL_API_KEY: "local-super-secret",
+      },
+    });
+    await hardenClient.request("initialize", { protocolVersion: "2025-03-26" });
+    hardenClient.notify("notifications/initialized");
+
+    mock.setBehavior({
+      overrideOnce: (_req, res) => {
+        res.statusCode = 500;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            message: "Echo super-secret-trial-key and Bearer other-token-xyz",
+          }),
+        );
+      },
+    });
+    const redactErr = await hardenClient.callTool("cohere_chat", { prompt: "leak test" });
+    assert.equal(redactErr.isError, true);
+    assert.ok(!redactErr.content[0].text.includes("super-secret-trial-key"), "COHERE_API_KEY must be redacted");
+    assert.ok(!redactErr.content[0].text.includes("other-token-xyz"), "Bearer token must be redacted");
+    assert.match(redactErr.content[0].text, /\[REDACTED\]/);
+
+    const reqBeforeRedir = mock.requests.length;
+    mock.setBehavior({
+      overrideOnce: (_req, res) => {
+        res.statusCode = 302;
+        res.setHeader("Location", `${mockLocal.url}/should-not-follow`);
+        res.end("Found");
+      },
+    });
+    const redirErr = await hardenClient.callTool("cohere_chat", { prompt: "redirect test" });
+    assert.equal(redirErr.isError, true);
+    assert.match(redirErr.content[0].text, /HTTP 302/);
+    assert.equal(mock.requests.length, reqBeforeRedir + 1);
+    assert.equal(parseToolJson(await hardenClient.callTool("cohere_budget_status")).total_calls, 0);
+
+    mockLocal.setBehavior({
+      overrideOnce: (_req, res) => {
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "text/html");
+        res.end("<html>not json</html>");
+      },
+    });
+    const htmlProbe = parseToolJson(await hardenClient.callTool("cohere_backends_status", { probe: true }));
+    assert.equal(htmlProbe.probes[mockLocal.url].reachable, false);
+    assert.match(htmlProbe.probes[mockLocal.url].error, /non-JSON/i);
+
+    const badMaxTok = await hardenClient.callTool("cohere_rerank", {
+      query: "q",
+      documents: ["a"],
+      max_tokens_per_doc: -5,
+    });
+    assert.equal(badMaxTok.isError, true);
+    const badTopK = await hardenClient.callTool("cohere_embed_search", {
+      query: "q",
+      documents: ["a"],
+      top_k: 0,
+    });
+    assert.equal(badTopK.isError, true);
+    const badRrTopN = await hardenClient.callTool("cohere_embed_search", {
+      query: "q",
+      documents: ["a"],
+      rerank_top_n: -1,
+    });
+    assert.equal(badRrTopN.isError, true);
+    await hardenClient.close();
+
+    // 11c. Multi-step concurrent cloud cap reservation (cap=3, two concurrent 3-call embed_search+rerank)
+    const multiRaceDir = path.join(tempRoot, "multirace");
+    const multiRaceClient = createMcpClient({
+      dataDir: multiRaceDir,
+      env: {
+        COHERE_API_BASE: mock.url,
+        COHERE_API_KEY: "test-key-multirace",
+        COHERE_MONTHLY_CALL_CAP: "3",
+      },
+    });
+    await multiRaceClient.request("initialize", { protocolVersion: "2025-03-26" });
+    multiRaceClient.notify("notifications/initialized");
+    const reqBeforeMultiRace = mock.requests.length;
+    mock.setBehavior({ delayMs: 80 });
+    const [mr1, mr2] = await Promise.all([
+      multiRaceClient.callTool("cohere_embed_search", {
+        query: "multi race query alpha",
+        documents: ["multi race doc alpha"],
+        rerank: true,
+      }),
+      multiRaceClient.callTool("cohere_embed_search", {
+        query: "multi race query beta",
+        documents: ["multi race doc beta"],
+        rerank: true,
+      }),
+    ]);
+    assert.equal([mr1, mr2].filter((r) => !r.isError).length, 1, "Only 1 multi-step request should pass cap=3");
+    assert.equal([mr1, mr2].filter((r) => r.isError).length, 1, "Second multi-step request must be blocked upfront");
+    assert.equal(mock.requests.length - reqBeforeMultiRace, 3, "Blocked request must spend 0 partial cloud calls");
+    await multiRaceClient.close();
+
+    // 11d. Extra secret filenames (.npmrc, id_ecdsa) skipped + corrupt ledger backup
+    const secretCorpusDir = path.join(tempRoot, "secret-corpus");
+    fs.mkdirSync(secretCorpusDir, { recursive: true });
+    fs.writeFileSync(path.join(secretCorpusDir, "ok.md"), "safe content\n", "utf8");
+    fs.writeFileSync(path.join(secretCorpusDir, ".npmrc"), "//registry.npmjs.org/:_authToken=secret\n", "utf8");
+    fs.writeFileSync(path.join(secretCorpusDir, "id_ecdsa.txt"), "PRIVATE KEY\n", "utf8");
+    const corruptDataDir = path.join(tempRoot, "corrupt-ledger");
+    fs.mkdirSync(corruptDataDir, { recursive: true });
+    fs.writeFileSync(path.join(corruptDataDir, "usage-ledger.json"), "{broken json", "utf8");
+    const secClient = createMcpClient({
+      dataDir: corruptDataDir,
+      env: { COHERE_API_BASE: mock.url, COHERE_API_KEY: "test-key-sec" },
+    });
+    await secClient.request("initialize", { protocolVersion: "2025-03-26" });
+    secClient.notify("notifications/initialized");
+    const secIdx = parseToolJson(
+      await secClient.callTool("cohere_corpus_index", {
+        corpus_name: "sec-check",
+        root_dir: secretCorpusDir,
+        extensions: [".md", ".txt", ".npmrc"],
+      }),
+    );
+    assert.equal(secIdx.files_indexed, 1);
+    assert.equal(secIdx.files_skipped_secret, 2);
+    // Trigger ledger write to verify corrupt backup is created
+    parseToolJson(await secClient.callTool("cohere_rerank", { query: "a", documents: ["alpha"] }));
+    const corruptFiles = fs.readdirSync(corruptDataDir).filter((f) => f.startsWith("usage-ledger.json.corrupt."));
+    assert.equal(corruptFiles.length, 1, "Corrupt usage-ledger.json must be backed up before overwrite");
+    await secClient.close();
+
     console.log("ALL v1.3.0 HARDENED SMOKE TESTS PASSED");
     console.log(
       JSON.stringify(

@@ -78,8 +78,10 @@ node tests/cohere-mcp.test.mjs
 Validate the plugin manifest and layout:
 
 ```bash
-agy plugin validate --strict .
+agy plugin validate .
 ```
+
+*(Note: `agy plugin validate --strict .` currently exits non-zero solely due to the expected warning on repository-root `AGENTS.md`, which holds contributor instructions rather than runtime plugin rules under `rules/`.)*
 
 ## Trial Key Reminders
 

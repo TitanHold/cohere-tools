@@ -86,8 +86,19 @@ const SECRET_FILENAME_PATTERNS = [
   /^\.env\..+$/i,
   /\.pem$/i,
   /\.key$/i,
+  /\.p12$/i,
+  /\.pfx$/i,
+  /\.jks$/i,
+  /\.keystore$/i,
+  /\.kdbx$/i,
   /^id_rsa/i,
   /^id_ed25519/i,
+  /^id_ecdsa/i,
+  /^id_dsa/i,
+  /^\.netrc$/i,
+  /^\.npmrc$/i,
+  /^\.pypirc$/i,
+  /^\.htpasswd$/i,
   /^credentials\.json$/i,
   /^service-account.*\.json$/i,
 ];
@@ -140,6 +151,10 @@ function parseDataDir(argv) {
   return path.join(os.homedir(), ".gemini", "antigravity", "plugin-data", SERVER_NAME);
 }
 
+function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
 function redactUrl(rawUrl) {
   try {
     const parsed = new URL(rawUrl);
@@ -147,10 +162,30 @@ function redactUrl(rawUrl) {
       parsed.username = "***";
       parsed.password = "***";
     }
+    for (const [k] of Array.from(parsed.searchParams.entries())) {
+      if (/key|token|secret|auth|password|sig/i.test(k)) {
+        parsed.searchParams.set(k, "***");
+      }
+    }
     return parsed.toString().replace(/\/+$/, "");
   } catch {
-    return String(rawUrl || "");
+    const raw = String(rawUrl || "");
+    return raw ? raw.replace(/:\/\/[^/@\s]+@/, "://***@").replace(/[?#].*$/, "") : "";
   }
+}
+
+function redactSecrets(text) {
+  let out = String(text ?? "");
+  if (!out) {
+    return out;
+  }
+  const secrets = [getApiKey(), getLocalApiKey()].filter((s) => typeof s === "string" && s.length >= 4);
+  for (const secret of secrets) {
+    if (out.includes(secret)) {
+      out = out.split(secret).join("[REDACTED]");
+    }
+  }
+  return out.replace(/\b(Bearer)\s+[^\s"',;)]+/gi, "$1 [REDACTED]");
 }
 
 function isLoopbackHost(hostname) {
@@ -194,17 +229,47 @@ function getDefaultProvider() {
   return VALID_PROVIDERS.has(raw) ? raw : "cohere";
 }
 
+function validateLocalBase(raw, envName) {
+  const cleaned = String(raw || "").trim().replace(/\/+$/, "");
+  if (!cleaned) {
+    return "";
+  }
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new Error(`Invalid ${envName} URL: ${redactUrl(cleaned)}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Invalid ${envName} protocol '${parsed.protocol}'. Only http: and https: are supported.`);
+  }
+  if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname) && Boolean(getLocalApiKey())) {
+    const redacted = redactUrl(cleaned);
+    if (!warnedCleartextBases.has(`local:${redacted}`)) {
+      warnedCleartextBases.add(`local:${redacted}`);
+      process.stderr.write(
+        `[cohere-tools] WARNING: ${envName} (${redacted}) uses cleartext HTTP on a non-loopback host; COHERE_LOCAL_API_KEY may be exposed in transit.\n`,
+      );
+    }
+  }
+  return cleaned;
+}
+
 function getLocalBase(capability) {
   const shared = (process.env.COHERE_LOCAL_API_BASE || "").trim();
   let specific = "";
+  let envName = "COHERE_LOCAL_API_BASE";
   if (capability === "chat") {
     specific = (process.env.COHERE_LOCAL_CHAT_BASE || "").trim();
+    if (specific) envName = "COHERE_LOCAL_CHAT_BASE";
   } else if (capability === "embed") {
     specific = (process.env.COHERE_LOCAL_EMBED_BASE || "").trim();
+    if (specific) envName = "COHERE_LOCAL_EMBED_BASE";
   } else if (capability === "rerank") {
     specific = (process.env.COHERE_LOCAL_RERANK_BASE || "").trim();
+    if (specific) envName = "COHERE_LOCAL_RERANK_BASE";
   }
-  return (specific || shared).replace(/\/+$/, "");
+  return validateLocalBase(specific || shared, envName);
 }
 
 function getLocalApiKey() {
@@ -346,7 +411,7 @@ function getAllowedRoots() {
 
 function isPathInsideRoot(targetPath, rootPath) {
   const rel = path.relative(rootPath, targetPath);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !rel.startsWith("../") && !path.isAbsolute(rel));
 }
 
 function assertRootAllowed(rootDir) {
@@ -387,6 +452,7 @@ const CORPORA_DIR = path.join(DATA_DIR, "corpora");
 
 let writeSeq = 0;
 let inFlightCloudCalls = 0;
+let unpersistedCloudCalls = 0;
 let embedCacheMemo = {
   mtimeMs: -1,
   size: -1,
@@ -400,14 +466,18 @@ function ensureDirSecure(dirPath) {
 function withFileLock(lockPath, fn, { timeoutMs = 5000, staleMs = 15_000 } = {}) {
   ensureDirSecure(path.dirname(lockPath));
   const deadline = Date.now() + timeoutMs;
+  const ownerToken = `${process.pid}:${Date.now()}:${crypto.randomBytes(6).toString("hex")}\n`;
   let fd = null;
   while (fd === null) {
     try {
       fd = fs.openSync(lockPath, "wx", 0o600);
-      fs.writeSync(fd, `${process.pid}:${Date.now()}\n`);
+      fs.writeSync(fd, ownerToken);
     } catch (err) {
       if (err?.code !== "EEXIST") {
         throw err;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out acquiring lockfile ${lockPath} after ${timeoutMs}ms.`);
       }
       try {
         const st = fs.statSync(lockPath);
@@ -433,7 +503,10 @@ function withFileLock(lockPath, fn, { timeoutMs = 5000, staleMs = 15_000 } = {})
       // ignore close error
     }
     try {
-      fs.unlinkSync(lockPath);
+      const currentOwner = fs.readFileSync(lockPath, "utf8");
+      if (currentOwner === ownerToken) {
+        fs.unlinkSync(lockPath);
+      }
     } catch {
       // ignore unlink error
     }
@@ -519,9 +592,27 @@ function getMonthBucket(ledger, monthKey) {
   return bucket;
 }
 
-function loadLedger() {
-  const data = readJsonFile(LEDGER_PATH, {});
-  return isPlainObject(data) ? data : {};
+function loadLedger({ backupCorrupt = false } = {}) {
+  if (!fs.existsSync(LEDGER_PATH)) {
+    return {};
+  }
+  try {
+    const raw = fs.readFileSync(LEDGER_PATH, "utf8");
+    const parsed = JSON.parse(raw);
+    return isPlainObject(parsed) ? parsed : {};
+  } catch (err) {
+    process.stderr.write(`[cohere-tools] Failed to read ${LEDGER_PATH}: ${err.message}\n`);
+    if (backupCorrupt) {
+      try {
+        const backupPath = `${LEDGER_PATH}.corrupt.${Date.now()}`;
+        fs.copyFileSync(LEDGER_PATH, backupPath);
+        process.stderr.write(`[cohere-tools] Backed up unreadable ledger to ${backupPath}\n`);
+      } catch {
+        // ignore backup error
+      }
+    }
+    return {};
+  }
 }
 
 function loadEmbedCache() {
@@ -584,7 +675,7 @@ function cacheKey(model, inputType, text, provider = "cohere", truncate = undefi
 
 function recordUsage({ endpoint = null, apiCalls = 0, cacheHits = 0, provider = "cohere" }) {
   return withFileLock(LEDGER_LOCK_PATH, () => {
-    const ledger = loadLedger();
+    const ledger = loadLedger({ backupCorrupt: true });
     const monthKey = currentMonthKey();
     const bucket = getMonthBucket(ledger, monthKey);
     if (apiCalls > 0) {
@@ -614,6 +705,9 @@ function safeRecordUsage(args) {
   try {
     return recordUsage(args);
   } catch (err) {
+    if (args?.apiCalls > 0 && args?.provider !== "local") {
+      unpersistedCloudCalls += args.apiCalls;
+    }
     process.stderr.write(`[cohere-tools] Failed to persist usage ledger: ${err.message}\n`);
     return buildBudgetSummary();
   }
@@ -638,15 +732,16 @@ function buildBudgetSummary(ledger = loadLedger()) {
   const bucket = getMonthBucket(ledger, monthKey);
   const cap = getMonthlyCap();
   const warningThreshold = getSoftWarningThreshold(cap);
-  const remaining = Math.max(0, cap - bucket.total_calls);
+  const effectiveTotalCalls = bucket.total_calls + unpersistedCloudCalls;
+  const remaining = Math.max(0, cap - effectiveTotalCalls);
   return {
     month_utc: monthKey,
-    total_calls: bucket.total_calls,
+    total_calls: effectiveTotalCalls,
     monthly_cap: cap,
     remaining_calls: remaining,
     soft_warning_threshold: warningThreshold,
-    warning_active: bucket.total_calls >= warningThreshold,
-    cap_reached: bucket.total_calls >= cap,
+    warning_active: effectiveTotalCalls >= warningThreshold,
+    cap_reached: effectiveTotalCalls >= cap,
     endpoints: { ...bucket.endpoints },
     local_calls: { ...bucket.local_calls },
     cache_hits: bucket.cache_hits,
@@ -685,13 +780,37 @@ function releaseCloudCalls(callsNeeded) {
   inFlightCloudCalls = Math.max(0, inFlightCloudCalls - callsNeeded);
 }
 
+function createCloudReservation(count, overrideCap) {
+  let remaining = count;
+  if (remaining > 0) {
+    reserveCloudCalls(remaining, overrideCap);
+  }
+  return {
+    consumeOne() {
+      if (remaining > 0) {
+        remaining -= 1;
+        return true;
+      }
+      return false;
+    },
+    releaseAll() {
+      if (remaining > 0) {
+        releaseCloudCalls(remaining);
+        remaining = 0;
+      }
+    },
+  };
+}
+
 function isValidEmbeddingVector(vec) {
   return Array.isArray(vec) && vec.length > 0 && vec.every((n) => typeof n === "number" && Number.isFinite(n));
 }
 
-async function coherePost(endpointPath, endpointTag, body, { overrideCap = false } = {}) {
+async function coherePost(endpointPath, endpointTag, body, { overrideCap = false, reserved = false } = {}) {
   const apiKey = ensureApiKeyOrThrow();
-  reserveCloudCalls(1, overrideCap);
+  if (!reserved) {
+    reserveCloudCalls(1, overrideCap);
+  }
 
   const url = `${getApiBase()}${endpointPath}`;
   let response;
@@ -699,6 +818,7 @@ async function coherePost(endpointPath, endpointTag, body, { overrideCap = false
   try {
     response = await fetch(url, {
       method: "POST",
+      redirect: "manual",
       headers: {
         Authorization: `Bearer ${apiKey}`,
         "Content-Type": "application/json",
@@ -707,13 +827,22 @@ async function coherePost(endpointPath, endpointTag, body, { overrideCap = false
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
+    if (response.type === "opaqueredirect") {
+      releaseCloudCalls(1);
+      throw new Error(`Cohere API error (unexpected redirect) on ${endpointPath}.`);
+    }
     rawText = await response.text();
   } catch (err) {
-    releaseCloudCalls(1);
+    if (!String(err?.message || "").startsWith("Cohere API error (unexpected redirect)")) {
+      releaseCloudCalls(1);
+    }
     if (err?.name === "TimeoutError" || err?.name === "AbortError") {
       throw new Error(`Cohere API request to ${endpointPath} timed out after ${REQUEST_TIMEOUT_MS / 1000}s.`);
     }
-    throw new Error(`Network error calling Cohere API (${endpointPath}): ${err.message}`);
+    if (String(err?.message || "").startsWith("Cohere API error (unexpected redirect)")) {
+      throw err;
+    }
+    throw new Error(`Network error calling Cohere API (${endpointPath}): ${redactSecrets(err.message)}`);
   }
 
   let parsed = null;
@@ -729,7 +858,7 @@ async function coherePost(endpointPath, endpointTag, body, { overrideCap = false
 
   if (!response.ok) {
     releaseCloudCalls(1);
-    const apiMsg = parsed?.message || rawText.slice(0, 400) || response.statusText;
+    const apiMsg = redactSecrets(parsed?.message || rawText.slice(0, 400) || response.statusText);
     if (response.status === 401 || response.status === 403) {
       throw new Error(
         `Cohere authentication failed (HTTP ${response.status}): ${apiMsg}. Verify COHERE_API_KEY on the cohere-tools plugin page (https://dashboard.cohere.com/api-keys).`,
@@ -746,7 +875,7 @@ async function coherePost(endpointPath, endpointTag, body, { overrideCap = false
   if (parseError || !isPlainObject(parsed)) {
     releaseCloudCalls(1);
     throw new Error(
-      `Cohere API returned HTTP ${response.status} with non-JSON or unexpected body on ${endpointPath}: ${rawText.slice(0, 200)}`,
+      `Cohere API returned HTTP ${response.status} with non-JSON or unexpected body on ${endpointPath}: ${redactSecrets(rawText.slice(0, 200))}`,
     );
   }
 
@@ -787,7 +916,7 @@ async function localFetchJson(url, { method = "POST", body = undefined, timeoutM
     if (err?.name === "TimeoutError" || err?.name === "AbortError") {
       throw new Error(`Local backend request to ${safeUrl} timed out after ${effectiveTimeoutMs}ms.`);
     }
-    throw new Error(`Network error calling local backend (${safeUrl}): ${err.message}`);
+    throw new Error(`Network error calling local backend (${safeUrl}): ${redactSecrets(err.message)}`);
   }
 
   let parsed = null;
@@ -821,7 +950,7 @@ async function localRerankPost({ model, query, documents, topN }) {
     resp = await localFetchJson(url, { method: "POST", body });
   }
   if (!resp.ok) {
-    const msg = resp.data?.error?.message || resp.data?.message || resp.rawText.slice(0, 400) || resp.statusText;
+    const msg = redactSecrets(resp.data?.error?.message || resp.data?.message || resp.rawText.slice(0, 400) || resp.statusText);
     throw new Error(`Local rerank error (HTTP ${resp.status}) on ${resp.safeUrl}: ${msg}`);
   }
   if (resp.parseError || !isPlainObject(resp.data)) {
@@ -935,7 +1064,7 @@ async function localEmbedPost({ model, texts }) {
     resp = await localFetchJson(url, { method: "POST", body });
   }
   if (!resp.ok) {
-    const msg = resp.data?.error?.message || resp.data?.message || resp.rawText.slice(0, 400) || resp.statusText;
+    const msg = redactSecrets(resp.data?.error?.message || resp.data?.message || resp.rawText.slice(0, 400) || resp.statusText);
     throw new Error(`Local embeddings error (HTTP ${resp.status}) on ${resp.safeUrl}: ${msg}`);
   }
   if (resp.parseError || !isPlainObject(resp.data)) {
@@ -1020,7 +1149,7 @@ async function localChatPost({
     },
   });
   if (!resp.ok) {
-    const msg = resp.data?.error?.message || resp.data?.message || resp.rawText.slice(0, 400) || resp.statusText;
+    const msg = redactSecrets(resp.data?.error?.message || resp.data?.message || resp.rawText.slice(0, 400) || resp.statusText);
     throw new Error(`Local chat error (HTTP ${resp.status}) on ${resp.safeUrl}: ${msg}`);
   }
   if (resp.parseError || !isPlainObject(resp.data)) {
@@ -1512,7 +1641,7 @@ function estimateUncachedEmbedBatches(requests) {
     for (const text of texts) {
       if (typeof text !== "string") continue;
       const key = cacheKey(model, inputType, text, provider, truncate);
-      if (!isValidEmbeddingVector(cache[key])) {
+      if (!hasOwn(cache, key) || !isValidEmbeddingVector(cache[key])) {
         missingKeys.add(key);
       }
     }
@@ -1529,6 +1658,7 @@ async function embedWithCache({
   overrideCap,
   maxEmbedCalls,
   provider = "cohere",
+  cloudReservation = null,
 }) {
   if (!Array.isArray(texts)) {
     throw new Error("'texts' must be an array of strings.");
@@ -1562,7 +1692,7 @@ async function embedWithCache({
       throw new Error(`Text at index ${i} must be a string.`);
     }
     const key = cacheKey(model, inputType, text, provider, truncate);
-    if (isValidEmbeddingVector(cache[key])) {
+    if (hasOwn(cache, key) && isValidEmbeddingVector(cache[key])) {
       vectors[i] = cache[key];
       cacheHits += 1;
     } else if (missingByKey.has(key)) {
@@ -1582,6 +1712,7 @@ async function embedWithCache({
   const warnings = [];
   let budget = buildBudgetSummary();
 
+  let localReservation = null;
   try {
     if (batchesNeeded > 0) {
       if (maxEmbedCalls !== undefined && batchesNeeded > maxEmbedCalls) {
@@ -1589,9 +1720,10 @@ async function embedWithCache({
           `Embedding guard blocked this request: ${missingEntries.length} uncached texts require ${batchesNeeded} API call(s), exceeding max_embed_calls=${maxEmbedCalls}. Increase max_embed_calls, narrow the corpus/path_prefix, or use mode: 'bm25' / 'bm25_rerank'.`,
         );
       }
-      if (provider !== "local") {
-        ensureCapAvailableOrThrow(batchesNeeded, overrideCap);
+      if (provider !== "local" && !cloudReservation) {
+        localReservation = createCloudReservation(batchesNeeded, overrideCap);
       }
+      const activeReservation = provider !== "local" ? (cloudReservation || localReservation) : null;
       for (let offset = 0; offset < missingEntries.length; offset += MAX_EMBED_BATCH_SIZE) {
         const batch = missingEntries.slice(offset, offset + MAX_EMBED_BATCH_SIZE);
         const batchTexts = batch.map(([, entry]) => entry.text);
@@ -1622,7 +1754,8 @@ async function embedWithCache({
           if (truncate) {
             body.truncate = truncate;
           }
-          const resp = await coherePost("/v2/embed", "embed", body, { overrideCap });
+          const alreadyReserved = activeReservation ? activeReservation.consumeOne() : false;
+          const resp = await coherePost("/v2/embed", "embed", body, { overrideCap, reserved: alreadyReserved });
           apiCalls += 1;
           cloudApiCalls += 1;
           budget = resp.budget;
@@ -1652,6 +1785,9 @@ async function embedWithCache({
       }
     }
   } finally {
+    if (localReservation) {
+      localReservation.releaseAll();
+    }
     if (cacheHits > 0) {
       budget = await ledgerMutex(() => safeRecordUsage({ cacheHits, provider }));
     }
@@ -1674,7 +1810,7 @@ async function embedWithCache({
   };
 }
 
-async function handleRerank(args) {
+async function handleRerank(args, { cloudReservation = null } = {}) {
   const query = args.query;
   if (typeof query !== "string" || !query.trim()) {
     throw new Error("'query' must be a non-empty string.");
@@ -1697,6 +1833,12 @@ async function handleRerank(args) {
   if (args.top_n !== undefined && (!Number.isInteger(args.top_n) || args.top_n <= 0)) {
     throw new Error(`Invalid 'top_n': ${args.top_n}. Expected a positive integer.`);
   }
+  if (
+    args.max_tokens_per_doc !== undefined &&
+    (!Number.isInteger(args.max_tokens_per_doc) || args.max_tokens_per_doc <= 0)
+  ) {
+    throw new Error(`Invalid 'max_tokens_per_doc': ${args.max_tokens_per_doc}. Expected a positive integer.`);
+  }
   const topN = args.top_n !== undefined ? Math.min(args.top_n, docs.length) : Math.min(8, docs.length);
   const overrideCap = Boolean(args.override_cap);
   const docTexts = docs.map((d) => d.text);
@@ -1712,10 +1854,11 @@ async function handleRerank(args) {
       documents: docTexts,
       top_n: topN,
     };
-    if (Number.isInteger(args.max_tokens_per_doc) && args.max_tokens_per_doc > 0) {
+    if (args.max_tokens_per_doc !== undefined) {
       body.max_tokens_per_doc = args.max_tokens_per_doc;
     }
-    ({ data, budget } = await coherePost("/v2/rerank", "rerank", body, { overrideCap }));
+    const alreadyReserved = cloudReservation ? cloudReservation.consumeOne() : false;
+    ({ data, budget } = await coherePost("/v2/rerank", "rerank", body, { overrideCap, reserved: alreadyReserved }));
   }
 
   if (!Array.isArray(data.results)) {
@@ -1851,11 +1994,17 @@ async function handleEmbedSearch(args) {
       budget: buildBudgetSummary(),
     };
   }
-  const topK = Number.isInteger(args.top_k) && args.top_k > 0 ? Math.min(args.top_k, docs.length) : Math.min(10, docs.length);
+  if (args.top_k !== undefined && (!Number.isInteger(args.top_k) || args.top_k <= 0)) {
+    throw new Error(`Invalid 'top_k': ${args.top_k}. Expected a positive integer.`);
+  }
+  if (args.rerank_top_n !== undefined && (!Number.isInteger(args.rerank_top_n) || args.rerank_top_n <= 0)) {
+    throw new Error(`Invalid 'rerank_top_n': ${args.rerank_top_n}. Expected a positive integer.`);
+  }
+  const topK = args.top_k !== undefined ? Math.min(args.top_k, docs.length) : Math.min(10, docs.length);
   const maxEmbedCalls = parseMaxEmbedCalls(args.max_embed_calls, undefined);
   const overrideCap = Boolean(args.override_cap);
 
-  // Upfront multi-step budget & max_embed_calls pre-check before any HTTP request.
+  // Upfront multi-step budget & max_embed_calls pre-check and atomic in-flight reservation.
   const docTexts = docs.map((d) => d.text);
   const totalEmbedBatches = estimateUncachedEmbedBatches([
     { provider: embedProvider, model: embedModel, inputType: "search_document", texts: docTexts },
@@ -1868,100 +2017,107 @@ async function handleEmbedSearch(args) {
   }
   const totalCloudCallsNeeded =
     (embedProvider === "cohere" ? totalEmbedBatches : 0) + (doRerank && rerankProvider === "cohere" ? 1 : 0);
-  if (totalCloudCallsNeeded > 0) {
-    ensureCapAvailableOrThrow(totalCloudCallsNeeded, overrideCap);
-  }
+  const cloudReservation = totalCloudCallsNeeded > 0 ? createCloudReservation(totalCloudCallsNeeded, overrideCap) : null;
 
-  const docEmbed = await embedWithCache({
-    provider: embedProvider,
-    model: embedModel,
-    inputType: "search_document",
-    texts: docTexts,
-    overrideCap,
-  });
-  const queryEmbed = await embedWithCache({
-    provider: embedProvider,
-    model: embedModel,
-    inputType: "search_query",
-    texts: [query],
-    overrideCap,
-  });
-
-  const queryVec = queryEmbed.vectors[0];
-  const scored = docs
-    .map((doc, idx) => {
-      const entry = {
-        index: doc.index,
-        cosine_score: Number(cosineSimilarity(queryVec, docEmbed.vectors[idx]).toFixed(6)),
-        text: doc.text,
-      };
-      if (doc.id !== undefined) entry.id = doc.id;
-      if (doc.source !== undefined) entry.source = doc.source;
-      return entry;
-    })
-    .sort((a, b) => b.cosine_score - a.cosine_score)
-    .slice(0, topK);
-
-  let totalApiCalls = docEmbed.api_calls + queryEmbed.api_calls;
-  let cloudApiCalls = docEmbed.cloud_api_calls + queryEmbed.cloud_api_calls;
-  let localApiCalls = docEmbed.local_api_calls + queryEmbed.local_api_calls;
-  const totalCacheHits = docEmbed.cache_hits + queryEmbed.cache_hits;
-  let budget = queryEmbed.budget;
-  let finalResults = scored;
-  let reranked = false;
-
-  if (doRerank && scored.length > 0) {
-    const rerankTopN =
-      Number.isInteger(args.rerank_top_n) && args.rerank_top_n > 0
-        ? Math.min(args.rerank_top_n, scored.length)
-        : Math.min(5, scored.length);
-    const rr = await handleRerank({
-      provider: rerankProvider,
-      model: rerankModel,
-      query,
-      documents: scored.map((item) => ({
-        text: item.text,
-        id: item.id,
-        source: item.source,
-      })),
-      top_n: rerankTopN,
-      override_cap: overrideCap,
+  try {
+    const docEmbed = await embedWithCache({
+      provider: embedProvider,
+      model: embedModel,
+      inputType: "search_document",
+      texts: docTexts,
+      overrideCap,
+      cloudReservation,
     });
-    totalApiCalls += 1;
-    if (rerankProvider === "local") {
-      localApiCalls += 1;
-    } else {
-      cloudApiCalls += 1;
+    const queryEmbed = await embedWithCache({
+      provider: embedProvider,
+      model: embedModel,
+      inputType: "search_query",
+      texts: [query],
+      overrideCap,
+      cloudReservation,
+    });
+
+    const queryVec = queryEmbed.vectors[0];
+    const scored = docs
+      .map((doc, idx) => {
+        const entry = {
+          index: doc.index,
+          cosine_score: Number(cosineSimilarity(queryVec, docEmbed.vectors[idx]).toFixed(6)),
+          text: doc.text,
+        };
+        if (doc.id !== undefined) entry.id = doc.id;
+        if (doc.source !== undefined) entry.source = doc.source;
+        return entry;
+      })
+      .sort((a, b) => b.cosine_score - a.cosine_score)
+      .slice(0, topK);
+
+    let totalApiCalls = docEmbed.api_calls + queryEmbed.api_calls;
+    let cloudApiCalls = docEmbed.cloud_api_calls + queryEmbed.cloud_api_calls;
+    let localApiCalls = docEmbed.local_api_calls + queryEmbed.local_api_calls;
+    const totalCacheHits = docEmbed.cache_hits + queryEmbed.cache_hits;
+    let budget = queryEmbed.budget;
+    let finalResults = scored;
+    let reranked = false;
+
+    if (doRerank && scored.length > 0) {
+      const rerankTopN =
+        args.rerank_top_n !== undefined ? Math.min(args.rerank_top_n, scored.length) : Math.min(5, scored.length);
+      const rr = await handleRerank(
+        {
+          provider: rerankProvider,
+          model: rerankModel,
+          query,
+          documents: scored.map((item) => ({
+            text: item.text,
+            id: item.id,
+            source: item.source,
+          })),
+          top_n: rerankTopN,
+          override_cap: overrideCap,
+        },
+        { cloudReservation },
+      );
+      totalApiCalls += 1;
+      if (rerankProvider === "local") {
+        localApiCalls += 1;
+      } else {
+        cloudApiCalls += 1;
+      }
+      budget = rr.budget;
+      reranked = true;
+      finalResults = rr.results.map((item) => {
+        const orig = scored[item.index];
+        const merged = {
+          index: orig.index,
+          relevance_score: item.relevance_score,
+          cosine_score: orig.cosine_score,
+          text: item.text,
+        };
+        if (item.id !== undefined) merged.id = item.id;
+        if (item.source !== undefined) merged.source = item.source;
+        return merged;
+      });
     }
-    budget = rr.budget;
-    reranked = true;
-    finalResults = rr.results.map((item) => {
-      const orig = scored[item.index];
-      const merged = {
-        index: orig.index,
-        relevance_score: item.relevance_score,
-        cosine_score: orig.cosine_score,
-        text: item.text,
-      };
-      if (item.id !== undefined) merged.id = item.id;
-      if (item.source !== undefined) merged.source = item.source;
-      return merged;
-    });
-  }
 
-  return {
-    embed_provider: embedProvider,
-    embed_model: embedModel,
-    rerank_provider: reranked ? rerankProvider : null,
-    rerank_model: reranked ? rerankModel : null,
-    reranked,
-    cache_hits: totalCacheHits,
-    api_calls: totalApiCalls,
-    cloud_api_calls: cloudApiCalls,
-    local_api_calls: localApiCalls,
-    results: finalResults,
-    budget,
-  };
+    return {
+      embed_provider: embedProvider,
+      embed_model: embedModel,
+      rerank_provider: reranked ? rerankProvider : null,
+      rerank_model: reranked ? rerankModel : null,
+      reranked,
+      cache_hits: totalCacheHits,
+      api_calls: totalApiCalls,
+      cloud_api_calls: cloudApiCalls,
+      local_api_calls: localApiCalls,
+      results: finalResults,
+      budget,
+    };
+  } finally {
+    if (cloudReservation) {
+      cloudReservation.releaseAll();
+    }
+  }
 }
 
 async function handleChat(args) {
@@ -2441,87 +2597,125 @@ async function handleCorpusSearch(args) {
   }
   const totalCloudCallsNeeded =
     (embedProvider === "cohere" ? totalEmbedBatches : 0) + (doRerank && rerankProvider === "cohere" ? 1 : 0);
-  if (totalCloudCallsNeeded > 0) {
-    ensureCapAvailableOrThrow(totalCloudCallsNeeded, overrideCap);
-  }
+  const cloudReservation = totalCloudCallsNeeded > 0 ? createCloudReservation(totalCloudCallsNeeded, overrideCap) : null;
 
-  const docEmbed = await embedWithCache({
-    provider: embedProvider,
-    model: embedModel,
-    inputType: "search_document",
-    texts: chunkTexts,
-    overrideCap,
-  });
-  const queryEmbed = await embedWithCache({
-    provider: embedProvider,
-    model: embedModel,
-    inputType: "search_query",
-    texts: [query],
-    overrideCap,
-  });
+  try {
+    const docEmbed = await embedWithCache({
+      provider: embedProvider,
+      model: embedModel,
+      inputType: "search_document",
+      texts: chunkTexts,
+      overrideCap,
+      cloudReservation,
+    });
+    const queryEmbed = await embedWithCache({
+      provider: embedProvider,
+      model: embedModel,
+      inputType: "search_query",
+      texts: [query],
+      overrideCap,
+      cloudReservation,
+    });
 
-  totalCacheHits = docEmbed.cache_hits + queryEmbed.cache_hits;
-  totalApiCalls = docEmbed.api_calls + queryEmbed.api_calls;
-  cloudApiCalls = docEmbed.cloud_api_calls + queryEmbed.cloud_api_calls;
-  localApiCalls = docEmbed.local_api_calls + queryEmbed.local_api_calls;
-  budget = queryEmbed.budget;
+    totalCacheHits = docEmbed.cache_hits + queryEmbed.cache_hits;
+    totalApiCalls = docEmbed.api_calls + queryEmbed.api_calls;
+    cloudApiCalls = docEmbed.cloud_api_calls + queryEmbed.cloud_api_calls;
+    localApiCalls = docEmbed.local_api_calls + queryEmbed.local_api_calls;
+    budget = queryEmbed.budget;
 
-  const queryVec = queryEmbed.vectors[0];
-  const cosineScores = chunks.map((_, idx) => Number(cosineSimilarity(queryVec, docEmbed.vectors[idx]).toFixed(6)));
-  const semIndices = chunks
-    .map((_, idx) => idx)
-    .sort((a, b) => cosineScores[b] - cosineScores[a])
-    .slice(0, candidatePoolSize);
-
-  let pool;
-  if (mode === "semantic") {
-    pool = semIndices.map((idx) => ({
-      idx,
-      chunk: chunks[idx],
-      cosine_score: cosineScores[idx],
-    }));
-  } else {
-    const bm25Scores = computeBm25Scores(chunks, query);
-    const bm25Indices = chunks
+    const queryVec = queryEmbed.vectors[0];
+    const cosineScores = chunks.map((_, idx) => Number(cosineSimilarity(queryVec, docEmbed.vectors[idx]).toFixed(6)));
+    const semIndices = chunks
       .map((_, idx) => idx)
-      .filter((idx) => bm25Scores[idx] > 0)
-      .sort((a, b) => bm25Scores[b] - bm25Scores[a])
+      .sort((a, b) => cosineScores[b] - cosineScores[a])
       .slice(0, candidatePoolSize);
-    const rrfMap = computeRrfScores(bm25Indices, semIndices);
-    pool = Array.from(rrfMap.entries())
-      .map(([idx, rrf]) => ({
+
+    let pool;
+    if (mode === "semantic") {
+      pool = semIndices.map((idx) => ({
         idx,
         chunk: chunks[idx],
-        bm25_score: Number(bm25Scores[idx].toFixed(6)),
         cosine_score: cosineScores[idx],
-        rrf_score: Number(rrf.toFixed(6)),
-      }))
-      .sort((a, b) => b.rrf_score - a.rrf_score);
-  }
-
-  if (doRerank && pool.length > 0) {
-    const rerankPool = pool.slice(0, Math.min(candidatePoolSize, pool.length));
-    const rr = await handleRerank({
-      provider: rerankProvider,
-      model: rerankModel,
-      query,
-      documents: rerankPool.map((item) => ({ text: item.chunk.text, source: item.chunk.source })),
-      top_n: Math.min(topN, rerankPool.length),
-      override_cap: overrideCap,
-    });
-    totalApiCalls += 1;
-    if (rerankProvider === "local") {
-      localApiCalls += 1;
+      }));
     } else {
-      cloudApiCalls += 1;
+      const bm25Scores = computeBm25Scores(chunks, query);
+      const bm25Indices = chunks
+        .map((_, idx) => idx)
+        .filter((idx) => bm25Scores[idx] > 0)
+        .sort((a, b) => bm25Scores[b] - bm25Scores[a])
+        .slice(0, candidatePoolSize);
+      const rrfMap = computeRrfScores(bm25Indices, semIndices);
+      pool = Array.from(rrfMap.entries())
+        .map(([idx, rrf]) => ({
+          idx,
+          chunk: chunks[idx],
+          bm25_score: Number(bm25Scores[idx].toFixed(6)),
+          cosine_score: cosineScores[idx],
+          rrf_score: Number(rrf.toFixed(6)),
+        }))
+        .sort((a, b) => b.rrf_score - a.rrf_score);
     }
-    budget = rr.budget;
 
-    const results = rr.results.map((item, i) => {
-      const orig = rerankPool[item.index];
-      if (!orig) {
-        throw new Error(`Internal error: rerank index ${item.index} outside candidate pool.`);
+    if (doRerank && pool.length > 0) {
+      const rerankPool = pool.slice(0, Math.min(candidatePoolSize, pool.length));
+      const rr = await handleRerank(
+        {
+          provider: rerankProvider,
+          model: rerankModel,
+          query,
+          documents: rerankPool.map((item) => ({ text: item.chunk.text, source: item.chunk.source })),
+          top_n: Math.min(topN, rerankPool.length),
+          override_cap: overrideCap,
+        },
+        { cloudReservation },
+      );
+      totalApiCalls += 1;
+      if (rerankProvider === "local") {
+        localApiCalls += 1;
+      } else {
+        cloudApiCalls += 1;
       }
+      budget = rr.budget;
+
+      const results = rr.results.map((item, i) => {
+        const orig = rerankPool[item.index];
+        if (!orig) {
+          throw new Error(`Internal error: rerank index ${item.index} outside candidate pool.`);
+        }
+        const out = {
+          rank: i + 1,
+          source: orig.chunk.source,
+          start_line: orig.chunk.start_line,
+          end_line: orig.chunk.end_line,
+        };
+        if (orig.bm25_score !== undefined) out.bm25_score = orig.bm25_score;
+        out.cosine_score = orig.cosine_score;
+        if (orig.rrf_score !== undefined) out.rrf_score = orig.rrf_score;
+        out.relevance_score = item.relevance_score;
+        out.text = orig.chunk.text;
+        return out;
+      });
+
+      return {
+        corpus_name: corpusName,
+        mode,
+        reranked: true,
+        embed_provider: embedProvider,
+        embed_model: embedModel,
+        rerank_provider: rerankProvider,
+        rerank_model: rerankModel,
+        total_chunks_searched: chunks.length,
+        candidates_considered: rerankPool.length,
+        cache_hits: totalCacheHits,
+        api_calls: totalApiCalls,
+        cloud_api_calls: cloudApiCalls,
+        local_api_calls: localApiCalls,
+        results,
+        budget,
+      };
+    }
+
+    const results = pool.slice(0, topN).map((orig, i) => {
       const out = {
         rank: i + 1,
         source: orig.chunk.source,
@@ -2531,7 +2725,6 @@ async function handleCorpusSearch(args) {
       if (orig.bm25_score !== undefined) out.bm25_score = orig.bm25_score;
       out.cosine_score = orig.cosine_score;
       if (orig.rrf_score !== undefined) out.rrf_score = orig.rrf_score;
-      out.relevance_score = item.relevance_score;
       out.text = orig.chunk.text;
       return out;
     });
@@ -2539,13 +2732,11 @@ async function handleCorpusSearch(args) {
     return {
       corpus_name: corpusName,
       mode,
-      reranked: true,
+      reranked: false,
       embed_provider: embedProvider,
       embed_model: embedModel,
-      rerank_provider: rerankProvider,
-      rerank_model: rerankModel,
       total_chunks_searched: chunks.length,
-      candidates_considered: rerankPool.length,
+      candidates_considered: pool.length,
       cache_hits: totalCacheHits,
       api_calls: totalApiCalls,
       cloud_api_calls: cloudApiCalls,
@@ -2553,37 +2744,11 @@ async function handleCorpusSearch(args) {
       results,
       budget,
     };
+  } finally {
+    if (cloudReservation) {
+      cloudReservation.releaseAll();
+    }
   }
-
-  const results = pool.slice(0, topN).map((orig, i) => {
-    const out = {
-      rank: i + 1,
-      source: orig.chunk.source,
-      start_line: orig.chunk.start_line,
-      end_line: orig.chunk.end_line,
-    };
-    if (orig.bm25_score !== undefined) out.bm25_score = orig.bm25_score;
-    out.cosine_score = orig.cosine_score;
-    if (orig.rrf_score !== undefined) out.rrf_score = orig.rrf_score;
-    out.text = orig.chunk.text;
-    return out;
-  });
-
-  return {
-    corpus_name: corpusName,
-    mode,
-    reranked: false,
-    embed_provider: embedProvider,
-    embed_model: embedModel,
-    total_chunks_searched: chunks.length,
-    candidates_considered: pool.length,
-    cache_hits: totalCacheHits,
-    api_calls: totalApiCalls,
-    cloud_api_calls: cloudApiCalls,
-    local_api_calls: localApiCalls,
-    results,
-    budget,
-  };
 }
 
 function handleCorpusManage(args) {
@@ -2647,7 +2812,7 @@ function handleCorpusManage(args) {
   let cachedChunks = 0;
   for (const ch of corpus.chunks) {
     const key = cacheKey(lookupModel, "search_document", ch.text, lookupProvider);
-    if (isValidEmbeddingVector(cache[key])) {
+    if (hasOwn(cache, key) && isValidEmbeddingVector(cache[key])) {
       cachedChunks += 1;
     }
   }
@@ -2763,7 +2928,18 @@ async function probeLocalEndpoint(baseUrl, timeoutMs) {
         models: [],
         model_details: {},
         truncated_count: 0,
-        error: resp.data?.error?.message || resp.data?.message || resp.statusText,
+        error: redactSecrets(resp.data?.error?.message || resp.data?.message || resp.statusText),
+      };
+    }
+    if (resp.parseError || !isPlainObject(resp.data)) {
+      return {
+        reachable: false,
+        status: resp.status,
+        endpoint: redactUrl(usedEndpoint),
+        models: [],
+        model_details: {},
+        truncated_count: 0,
+        error: `Endpoint returned HTTP ${resp.status} with non-JSON body.`,
       };
     }
     const maxListed = 50;
@@ -2803,7 +2979,7 @@ async function probeLocalEndpoint(baseUrl, timeoutMs) {
       models: [],
       model_details: {},
       truncated_count: 0,
-      error: err.message || String(err),
+      error: redactSecrets(err.message || String(err)),
     };
   }
 }

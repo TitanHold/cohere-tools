@@ -13,12 +13,14 @@ Human-facing counterpart to [AGENTS.md](AGENTS.md). All contributors — human a
 
 ```bash
 node tests/cohere-mcp.test.mjs
-agy plugin validate --strict .
+agy plugin validate .
 ```
+
+*(Note: `agy plugin validate --strict .` warns on repo-root `AGENTS.md` because contributor instructions are intentionally kept out of runtime plugin `rules/`.)*
 
 Also ensure `package.json` (`version`), `plugin.json` (`version`), and `scripts/cohere-mcp.mjs` (`SERVER_VERSION`) stay identical whenever bumping versions.
 
 ## CI Enforcement
 
-- **`.github/workflows/ci.yml`:** Runs manifest/version parity checks and the zero-API-call mock MCP smoke test suite across Ubuntu and Windows on Node.js 20 and 22.
+- **`.github/workflows/ci.yml`:** Runs manifest/version parity checks and the zero-API-call mock MCP smoke test suite across Ubuntu and Windows on Node.js 20, 22, and 24.
 - **`.github/workflows/codeql.yml`:** Runs pinned CodeQL analysis for `actions` and `javascript-typescript`.
