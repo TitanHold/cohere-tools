@@ -27,7 +27,7 @@ Because this plugin declares the `COHERE_API_KEY` variable, Antigravity leaves i
 2. Enter your `COHERE_API_KEY` — or enter the sentinel `local` if you only use local backends.
 3. Enable the plugin.
 
-For local model setup (open-weight `command-r7b` / `aya-expanse` / `north-mini-code-1.0` / `tiny-aya-*`, local embeddings, and `/v1/rerank` servers), see [docs/local-backends.md](docs/local-backends.md) and the full **[GitHub Wiki](https://github.com/TitanHold/cohere-tools/wiki)**.
+For local model setup (open-weight `command-r7b` / `aya-expanse` / `north-mini-code-1.0` / `tiny-aya-*`, local embeddings, and `/v1/rerank` servers), see [docs/local-backends.md](docs/local-backends.md) and the full **[Documentation Wiki](docs/wiki/Home.md)** (mirrored in-repo from `cohere-tools.wiki`).
 
 ## Included MCP Tools
 
