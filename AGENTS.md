@@ -29,5 +29,7 @@ Trial-safe [Cohere v2 API](https://docs.cohere.com/) and local OpenAI/rerank int
 
 ```bash
 node tests/cohere-mcp.test.mjs
-agy plugin validate --strict .
+agy plugin validate .
 ```
+
+*(Note: `agy plugin validate --strict .` warns that repo-root `AGENTS.md` is not loaded by the plugin loader; keep it at the root for contributor governance rather than moving it into `rules/`, which would inject contributor instructions into plugin users' sessions.)*

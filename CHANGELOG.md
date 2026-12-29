@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Migrated repository object format from SHA-1 to **Git SHA-256** (`64`-character commit IDs) for `TitanHold` organization-wide parity.
+- Expanded CI matrix in `.github/workflows/ci.yml` to include Node.js `24` alongside `20` and `22`.
+- Clarified `agy plugin validate .` vs `--strict` warning for repo-root `AGENTS.md` in `README.md`, `AGENTS.md`, and `CONTRIBUTING.md`.
+
+### Security & Hardening
+- Validated local backend base URLs (`http:`/`https:` only) and warned on cleartext non-loopback HTTP when `COHERE_LOCAL_API_KEY` is configured.
+- Redacted API keys, `Bearer` tokens, and credential-like URL query parameters in error messages and `redactUrl`.
+- Set `redirect: "manual"` on Cohere Cloud POST requests so credential-bearing requests never silently follow redirects.
+- Hardened multi-step monthly cloud cap enforcement with upfront atomic in-flight reservations (`createCloudReservation`) across `embedWithCache`, `cohere_embed_search`, and `cohere_corpus_search`, in-memory tracking of `unpersistedCloudCalls` if ledger writes fail, and corrupt-ledger backup before overwrite.
+- Hardened cross-process lockfile ownership checks (`withFileLock`), exact `isPathInsideRoot` boundary matching, prototype-safe cache lookups, extended secret filename exclusions (`.p12`, `.pfx`, `.jks`, `.keystore`, `.kdbx`, `id_ecdsa*`, `id_dsa*`, `.netrc`, `.npmrc`, `.pypirc`, `.htpasswd`), non-JSON HTTP 200 probe rejection, and parameter validation for `max_tokens_per_doc`, `top_k`, and `rerank_top_n`.
 
 ### Added
 - Added SHA-pinned `.github/workflows/codeql.yml` (`actions`, `javascript-typescript`).
