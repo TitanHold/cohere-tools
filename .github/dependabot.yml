@@ -1,0 +1,16 @@
+version: 2
+updates:
+  # NOTE: cohere-tools is a zero-dependency Node.js (>=20) MCP server with no
+  # pyproject.toml, requirements*.txt, or npm dependencies/lockfile, so only
+  # github-actions updates are tracked by Dependabot.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 5
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
